@@ -363,12 +363,29 @@ export function App() {
     }
   };
 
+  /**
+   * Opens the print dialog once the math fonts are in memory.
+   *
+   * The printable pages are hidden on screen, so the browser has not fetched
+   * the KaTeX fonts unless a preview already drew some math (the editor does,
+   * the main page does not). KaTeX text stays invisible until its font
+   * arrives, so printing straight away leaves every number blank.
+   */
+  const printWhenReady = async (renderDelayMs: number) => {
+    const rendered = new Promise((r) => setTimeout(r, renderDelayMs));
+    const mathFonts = Array.from(document.fonts).filter((f) => f.family.includes('KaTeX'));
+    const loaded = Promise.allSettled(mathFonts.map((f) => f.load()));
+    // Never hold the print dialog back for long if a font request stalls
+    const giveUp = new Promise((r) => setTimeout(r, 5000));
+    await rendered;
+    await Promise.race([loaded, giveUp]);
+    window.print();
+  };
+
   const handlePrint = (isKey: boolean) => {
     setBatchPrintQueue(null);
     setPrintIsAnswerKey(isKey);
-    setTimeout(() => {
-      window.print();
-    }, 150);
+    printWhenReady(150);
   };
 
   const handleBatchPrint = (
@@ -377,9 +394,7 @@ export function App() {
   ) => {
     setBatchPrintQueue({ worksheets: worksheetsToPrint, mode });
     // Allow 400ms for all QR codes across all batch pages to render before opening browser print dialog
-    setTimeout(() => {
-      window.print();
-    }, 450);
+    printWhenReady(450);
   };
 
   const handleDownloadStudentPDF = async () => {
