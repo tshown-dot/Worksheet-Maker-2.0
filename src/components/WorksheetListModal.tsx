@@ -225,6 +225,7 @@ export const WorksheetListModal: React.FC<WorksheetListModalProps> = ({
           acceptable_alternatives: q.acceptable_alternatives || [],
           points: q.points || 1,
           rubric_notes: q.rubric_notes || '',
+          explanation: q.bounding_box?.explanation || '',
           standard: q.standard || undefined,
           bounding_box: q.bounding_box,
         })),

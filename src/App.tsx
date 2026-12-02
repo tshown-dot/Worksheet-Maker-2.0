@@ -284,21 +284,30 @@ export function App() {
       if (savedId) {
         await supabase.from('questions').delete().eq('worksheet_id', savedId);
 
-        const qPayload = worksheet.questions.map((q, idx) => ({
-          worksheet_id: savedId,
-          order_index: idx + 1,
-          page_number: q.page_number || 1,
-          prompt: q.prompt,
-          diagram_url: q.diagram_url || null,
-          question_type: q.question_type,
-          options: q.options || [],
-          correct_answer: q.correct_answer,
-          acceptable_alternatives: q.acceptable_alternatives || [],
-          points: q.points || 1,
-          rubric_notes: q.rubric_notes || '',
-          standard: q.standard || null,
-          bounding_box: q.bounding_box || {},
-        }));
+        const qPayload = worksheet.questions.map((q, idx) => {
+          const bbox = { ...(q.bounding_box || {}) };
+          const cleanExp = (q.explanation || '').trim();
+          if (cleanExp) {
+            bbox.explanation = cleanExp;
+          } else {
+            delete bbox.explanation;
+          }
+          return {
+            worksheet_id: savedId,
+            order_index: idx + 1,
+            page_number: q.page_number || 1,
+            prompt: q.prompt,
+            diagram_url: q.diagram_url || null,
+            question_type: q.question_type,
+            options: q.options || [],
+            correct_answer: q.correct_answer,
+            acceptable_alternatives: q.acceptable_alternatives || [],
+            points: q.points || 1,
+            rubric_notes: q.rubric_notes || '',
+            standard: q.standard || null,
+            bounding_box: bbox,
+          };
+        });
 
         const { error: qError } = await supabase.from('questions').insert(qPayload);
         if (qError) throw qError;

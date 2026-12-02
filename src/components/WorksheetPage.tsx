@@ -1,8 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import QRCode from 'qrcode';
-import { Worksheet, Question } from '../types/worksheet';
+import { Worksheet } from '../types/worksheet';
 import { MathText } from '../utils/mathRenderer';
-import { getStandardDescription } from '../utils/standards';
 import { getWorksheetTheme, rgb } from '../utils/worksheetTheme';
 
 interface WorksheetPageProps {
@@ -109,8 +108,8 @@ export const WorksheetPage: React.FC<WorksheetPageProps> = ({
       <div className="w-full">
         {/* Answer Key Alert Banner */}
         {isAnswerKey && (
-          <div className="mb-1 bg-blue-50 border border-blue-500 text-blue-900 text-[9px] font-extrabold px-2.5 py-0.5 rounded-xs uppercase tracking-wider inline-flex items-center">
-            <span className="mr-1.5 text-blue-600">★</span> OFFICIAL TEACHER MASTER • ANSWER KEY
+          <div className="mb-1 bg-blue-50 border border-blue-500 text-blue-900 text-[9px] font-extrabold px-2 py-0.5 rounded-xs uppercase tracking-wider inline-flex items-center">
+            <span className="mr-1 text-blue-600">★</span> ANSWER KEY
           </div>
         )}
 
@@ -230,14 +229,6 @@ export const WorksheetPage: React.FC<WorksheetPageProps> = ({
                             Question {q.order_index}
                           </span>
                         </div>
-                      {isAnswerKey && worksheet.track_standards !== false && q.standard && (
-                        <span className="text-[8.5px] font-bold text-purple-800 bg-purple-50 px-1.5 py-0.2 rounded-xs border border-purple-200">
-                          {q.standard}
-                          {getStandardDescription(q.standard)
-                            ? ` • ${getStandardDescription(q.standard)}`
-                            : ''}
-                        </span>
-                      )}
                     </div>
                     <div className="flex items-center gap-2 shrink-0" style={chipStyle}>
                       {theme.classLabel && (
@@ -275,16 +266,34 @@ export const WorksheetPage: React.FC<WorksheetPageProps> = ({
                               : 'grid grid-cols-2 gap-x-3 gap-y-0.5'
                           }`}
                         >
-                          {q.options.map((opt) => (
-                            <div key={opt.label} className="flex items-baseline space-x-1.5">
-                              <span className="font-extrabold text-slate-900 text-[12.5px] shrink-0">
-                                ({opt.label})
-                              </span>
-                              <div className="text-[12.5px] leading-snug font-sans text-slate-800">
-                                <MathText text={opt.text} />
+                          {q.options.map((opt) => {
+                            const isSelectedChoice =
+                              isAnswerKey &&
+                              opt.label.toUpperCase() === (q.correct_answer || '').trim().toUpperCase();
+                            return (
+                              <div
+                                key={opt.label}
+                                className={`flex items-baseline space-x-1.5 ${
+                                  isSelectedChoice ? 'text-blue-700 font-bold' : ''
+                                }`}
+                              >
+                                <span
+                                  className={`font-extrabold text-[12.5px] shrink-0 ${
+                                    isSelectedChoice ? 'text-blue-700' : 'text-slate-900'
+                                  }`}
+                                >
+                                  ({opt.label})
+                                </span>
+                                <div
+                                  className={`text-[12.5px] leading-snug font-sans ${
+                                    isSelectedChoice ? 'text-blue-700 font-bold' : 'text-slate-800'
+                                  }`}
+                                >
+                                  <MathText text={opt.text} />
+                                </div>
                               </div>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       );
                     })()}
@@ -312,23 +321,27 @@ export const WorksheetPage: React.FC<WorksheetPageProps> = ({
                     <span className="text-[7px] font-extrabold uppercase tracking-widest text-slate-400 bg-white/90 px-1 rounded-2xs inline-block self-start">
                       WORK SPACE
                     </span>
-                    {isAnswerKey && (q.rubric_notes || (worksheet.track_standards !== false && q.standard)) && (
-                      <div className="my-0.5 space-y-0.5 bg-white/95 p-1.5 rounded-xs border border-blue-100">
-                        {worksheet.track_standards !== false && q.standard && (
-                          <div className="text-[8px] font-semibold text-purple-800 leading-tight">
-                            Standard: {q.standard}{' '}
-                            {getStandardDescription(q.standard)
-                              ? `(${getStandardDescription(q.standard)})`
-                              : ''}
-                          </div>
-                        )}
-                        {q.rubric_notes && (
-                          <div className="text-[8.5px] text-blue-700 italic leading-tight font-sans">
-                            Rubric: {q.rubric_notes}
-                          </div>
-                        )}
-                      </div>
-                    )}
+                    {(() => {
+                      const explanationText = (q.explanation || q.bounding_box?.explanation || '').trim();
+                      if (!isAnswerKey || !explanationText) return null;
+                      const lines = explanationText
+                        .split(/\r?\n/)
+                        .map((l) => l.trim())
+                        .filter(Boolean);
+                      if (lines.length === 0) return null;
+                      return (
+                        <div className="flex-1 flex flex-col justify-center gap-0.5 py-0.5 overflow-hidden">
+                          {lines.map((line, idx) => (
+                            <div
+                              key={idx}
+                              className="text-[11.5px] leading-snug font-semibold text-blue-700 bg-white/80 px-1.5 py-0.2 rounded-2xs self-start max-w-full"
+                            >
+                              <MathText text={line} />
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* FINAL ANSWER BOX (High-Contrast 2px Black Border with Clean Light Header Strip) */}
@@ -344,40 +357,35 @@ export const WorksheetPage: React.FC<WorksheetPageProps> = ({
                     </div>
 
                     <div className="flex-1 flex items-center justify-center px-2 py-1 bg-white relative">
-                      {isAnswerKey ? (
-                        <div className="text-sm font-bold text-blue-800 font-sans flex items-center space-x-2">
-                          <span className="px-2.5 py-0.5 bg-blue-50 text-blue-900 rounded-xs font-extrabold border border-blue-300 text-sm">
-                            <MathText text={q.correct_answer || '—'} />
-                          </span>
-                          {q.question_type === 'multiple_choice' &&
-                            q.options?.find(
-                              (o) =>
-                                o.label.toUpperCase() ===
-                                q.correct_answer?.trim().toUpperCase()
-                            ) && (
-                              <span className="text-xs text-blue-800 font-medium truncate max-w-[140px]">
-                                <MathText
-                                  text={
-                                    q.options.find(
-                                      (o) =>
-                                        o.label.toUpperCase() ===
-                                        q.correct_answer?.trim().toUpperCase()
-                                    )?.text || ''
-                                  }
-                                />
-                              </span>
-                            )}
-                        </div>
-                      ) : q.question_type === 'multiple_choice' ? (
-                        /* Clean Scantron-Style Bubble Letter Choices */
+                      {q.question_type === 'multiple_choice' ? (
+                        /* Clean Scantron-Style Bubble Letter Choices (bubbled blue on Answer Key) */
                         <div className="flex items-center justify-around w-full px-2">
-                          {['A', 'B', 'C', 'D'].map((letter) => (
-                            <div key={letter} className="flex flex-col items-center">
-                              <div className="w-6 h-6 rounded-full border-1.5 border-slate-800 flex items-center justify-center font-bold text-xs text-slate-900 bg-white">
-                                {letter}
+                          {['A', 'B', 'C', 'D'].map((letter) => {
+                            const isBubbled =
+                              isAnswerKey &&
+                              letter === (q.correct_answer || '').trim().toUpperCase();
+                            return (
+                              <div key={letter} className="flex flex-col items-center">
+                                <div
+                                  className={`w-6 h-6 rounded-full border-1.5 flex items-center justify-center font-bold text-xs ${
+                                    isBubbled
+                                      ? 'bg-blue-700 border-blue-700 text-white shadow-2xs'
+                                      : 'border-slate-800 text-slate-900 bg-white'
+                                  }`}
+                                >
+                                  {letter}
+                                </div>
                               </div>
-                            </div>
-                          ))}
+                            );
+                          })}
+                        </div>
+                      ) : isAnswerKey ? (
+                        /* Open-ended answer written in bold blue ink right above the student answer baseline */
+                        <div className="w-full h-full relative flex items-center justify-center">
+                          <div className="w-11/12 border-b border-dashed border-slate-200 absolute bottom-1.5 pointer-events-none" />
+                          <div className="text-[15px] font-extrabold text-blue-700 font-sans relative z-10 text-center leading-tight px-1">
+                            <MathText text={q.correct_answer || '—'} />
+                          </div>
                         </div>
                       ) : (
                         /* Subtle writing baseline for student open-ended answer */

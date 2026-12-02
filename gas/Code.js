@@ -2853,6 +2853,17 @@ const CHECKABLE_RUBRIC_RULES = [
   "- The rubric steps must add up to \"points\". For multiple choice and one-step questions write \"N pts for the correct answer; no partial credit.\" When a specific wrong answer should earn partial or zero credit, name that exact answer."
 ].join('\n');
 
+/**
+ * Rules for writing concise, student-friendly worked solutions printed inside
+ * the Answer Key's work box for quick whole-class projection and review.
+ */
+const ANSWER_KEY_EXPLANATION_RULES = [
+  "- Also include an \"explanation\" string on every question object for the teacher's Answer Key PDF.",
+  "- Write \"explanation\" as 2 to 4 very short worked steps separated by \\n (valid JSON string escaping) so it fits inside a small worksheet work box, with math expressions wrapped in $...$ delimiters (e.g. \"$-48 \\\\div (-6) = 8$\\n$-3(-5) = +15$\\n$8 + 15 = 23$\").",
+  "- For multiple choice questions, write 1 or 2 short lines explaining why the correct choice is right (e.g. \"Like terms share the same variable and exponent.\\n$3x$ and $-7x$ both have $x^1$.\").",
+  "- Keep \"explanation\" strictly focused on solving the problem for students — NEVER mention points, partial credit, or grading rules in \"explanation\" (keep all scoring rules inside \"rubric_notes\")."
+].join('\n');
+
 const CLAUDE_POD_MODEL = 'claude-opus-5-5';
 const CLAUDE_POD_FALLBACK_MODELS = ['claude-opus-4-6', 'claude-opus-4-5'];
 const ANTHROPIC_API_VERSION = '2023-06-01';
@@ -2866,7 +2877,12 @@ function handleGenerateAndSavePODWeek_(body) {
   if (!callerPrompt) {
     throw new Error('Missing POD prompt.');
   }
-  const promptText = callerPrompt + '\n\nRUBRIC RULES (these override any earlier rubric instructions):\n' + CHECKABLE_RUBRIC_RULES;
+  const promptText =
+    callerPrompt +
+    '\n\nRUBRIC RULES (these override any earlier rubric instructions):\n' +
+    CHECKABLE_RUBRIC_RULES +
+    '\n\nANSWER KEY EXPLANATION RULES:\n' +
+    ANSWER_KEY_EXPLANATION_RULES;
 
   const props = PropertiesService.getScriptProperties();
   const apiKey = props.getProperty('ANTHROPIC_API_KEY');
@@ -3017,6 +3033,7 @@ function handleGenerateAndSavePODWeek_(body) {
         if (m) std = m[1];
       }
       const qType = item.question_type || 'numeric';
+      const explanation = String(item.explanation || item.solution || '').trim();
       return {
         worksheet_id: wsRow.id,
         order_index: idx + 1,
@@ -3027,9 +3044,9 @@ function handleGenerateAndSavePODWeek_(body) {
         correct_answer: String(item.correct_answer || item.answer || ''),
         acceptable_alternatives: Array.isArray(item.acceptable_alternatives) ? item.acceptable_alternatives : [],
         points: Number(item.points) || (qType === 'multi_step' ? 3 : 2),
-        rubric_notes: String(item.rubric_notes || item.explanation || ''),
+        rubric_notes: String(item.rubric_notes || ''),
         standard: std || null,
-        bounding_box: {}
+        bounding_box: explanation ? { explanation: explanation } : {}
       };
     });
 

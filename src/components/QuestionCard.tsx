@@ -450,6 +450,36 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
           </div>
         )}
 
+        {/* Worked Solution / Explanation (Shown on Answer Key) */}
+        <div className="p-3 bg-blue-50/50 rounded-lg border border-blue-200 space-y-2">
+          <label className="block text-xs font-bold text-blue-900 uppercase tracking-wider flex items-center space-x-1.5">
+            <span>Worked Solution / Explanation (Shown on Answer Key)</span>
+          </label>
+          <textarea
+            rows={3}
+            value={question.explanation || ''}
+            onChange={(e) => onUpdate({ explanation: e.target.value })}
+            placeholder={`One short step per line using $...$ for math:\nSubtract 4 from both sides: $\\frac{x}{3} = 6$\nMultiply both sides by 3: $x = 18$`}
+            className="w-full px-3 py-2 bg-white border border-blue-200 rounded-lg text-xs text-slate-800 focus:ring-2 focus:ring-blue-500 font-sans"
+          />
+          {question.explanation && question.explanation.trim() && (
+            <div className="p-2 bg-white border border-blue-100 rounded-lg space-y-0.5">
+              <span className="text-[10px] font-bold text-blue-600 uppercase tracking-wider block">
+                Answer Key Preview:
+              </span>
+              {question.explanation
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .filter(Boolean)
+                .map((line, lIdx) => (
+                  <div key={lIdx} className="text-xs font-semibold text-blue-700 leading-snug">
+                    <MathText text={line} />
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+
         {/* Rubric Notes / AI Grading Instructions */}
         <div>
           <label className="block text-xs font-semibold text-slate-600 uppercase tracking-wider mb-1 flex items-center space-x-1">

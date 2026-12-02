@@ -24,12 +24,13 @@ TASK: Return a valid JSON array in this exact schema (no conversational text or 
 
 [
   {
-    "prompt": "Solve for x: \\frac{x}{3} + 4 = 10",
+    "prompt": "Solve for $x$: $\\frac{x}{3} + 4 = 10$",
     "question_type": "numeric",
     "standard": "6.EE.B.7",
     "correct_answer": "18",
     "acceptable_alternatives": ["x = 18", "18"],
     "points": 2,
+    "explanation": "Subtract 4 from both sides: $\\frac{x}{3} = 6$\\nMultiply both sides by 3: $x = 18$",
     "rubric_notes": "1 pt for subtracting 4 (x/3 = 6), 1 pt for multiplying by 3."
   }
 ]
@@ -37,6 +38,7 @@ TASK: Return a valid JSON array in this exact schema (no conversational text or 
 RULES:
 - "standard" must be the middle school NJSLS / Common Core math standard (e.g. "6.NS.C.7a", "6.EE.B.7", "5.NF.B.6", "7.RP.A.2").
 - Wrap inline math expressions in $...$ delimiters (e.g. "Evaluate $3x^2 - 4.5$ when $x = 2.4$."). Keep English words like "when" outside the $...$ delimiters, and do not add raw \\quad spacing.
+- "explanation" must be a concise, student-friendly worked solution shown on the Answer Key (2-4 short steps separated by \\n, with math wrapped in $...$; for multiple choice, 1-2 short lines explaining why the right option is correct). Never mention points or grading rules in "explanation".
 - "rubric_notes" must split the points into steps that can be checked from what the student writes on the page: a written setup or calculation, a specific intermediate result, or the final answer. Name the exact value or expression each step expects (e.g. "1 pt for writing 10^3 = 1000, 1 pt for 5^3 = 125, 1 pt for 875").
 - Never write a rubric step about what the student thinks, recognises or understands (e.g. "1 pt for identifying this is a GCF problem"), and never give a point for leaving a number from the question unchanged (e.g. "1 pt for keeping x the same"). Describe the written evidence instead (e.g. "1 pt if the work lists the factors of both 24 and 36, or the answer is a common factor other than 12").
 - The rubric steps must add up to "points". For multiple choice and one-step questions write "N pts for the correct answer; no partial credit." When a specific wrong answer should earn partial or zero credit, name that exact answer.`;
@@ -131,7 +133,8 @@ RULES:
             correct_answer: String(item.correct_answer || item.answer || ''),
             acceptable_alternatives: item.acceptable_alternatives || [],
             points: Number(item.points) || (qType === 'multi_step' ? 3 : 2),
-            rubric_notes: item.rubric_notes || item.explanation || '',
+            rubric_notes: String(item.rubric_notes || ''),
+            explanation: String(item.explanation || item.solution || '').trim(),
             standard: standard || undefined,
           };
         });

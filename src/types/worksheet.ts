@@ -5,18 +5,19 @@ export type StylePreset = 'spiral' | 'classwork' | 'pod' | 'quiz' | 'exit_ticket
 export type SpacingMode = 'compact' | 'balanced' | 'spacious';
 
 export interface BoundingBox {
-  work_box: {
+  work_box?: {
     x_mm: number;
     y_mm: number;
     w_mm: number;
     h_mm: number;
   };
-  answer_box: {
+  answer_box?: {
     x_mm: number;
     y_mm: number;
     w_mm: number;
     h_mm: number;
   };
+  explanation?: string;
 }
 
 export interface QuestionOption {
@@ -36,6 +37,7 @@ export interface Question {
   acceptable_alternatives: string[];
   points: number;
   rubric_notes: string;
+  explanation?: string;
   standard?: string;
   bounding_box?: BoundingBox;
 }
