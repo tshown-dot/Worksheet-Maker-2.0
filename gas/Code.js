@@ -2873,16 +2873,23 @@ const ANTHROPIC_API_VERSION = '2023-06-01';
  * worksheets, saves them to Supabase (`worksheets` + `questions`), and returns the created IDs.
  */
 function handleGenerateAndSavePODWeek_(body) {
-  const callerPrompt = String((body && body.prompt) || '').trim();
-  if (!callerPrompt) {
+  // Callers may send one prompt per school day ("prompts"); each day is then
+  // generated in its own parallel Claude request, which keeps the whole run
+  // well inside the 6-minute Apps Script limit. A single "prompt" still works.
+  const dayPrompts = Array.isArray(body && body.prompts)
+    ? body.prompts.map(p => String(p || '').trim()).filter(Boolean)
+    : [];
+  const callerPrompts = dayPrompts.length > 0 ? dayPrompts : [String((body && body.prompt) || '').trim()].filter(Boolean);
+  if (callerPrompts.length === 0) {
     throw new Error('Missing POD prompt.');
   }
-  const promptText =
-    callerPrompt +
+  const promptTexts = callerPrompts.map(p =>
+    p +
     '\n\nRUBRIC RULES (these override any earlier rubric instructions):\n' +
     CHECKABLE_RUBRIC_RULES +
     '\n\nANSWER KEY EXPLANATION RULES:\n' +
-    ANSWER_KEY_EXPLANATION_RULES;
+    ANSWER_KEY_EXPLANATION_RULES
+  );
 
   const props = PropertiesService.getScriptProperties();
   const apiKey = props.getProperty('ANTHROPIC_API_KEY');
@@ -2893,52 +2900,87 @@ function handleGenerateAndSavePODWeek_(body) {
   const primaryModel = props.getProperty('ANTHROPIC_MODEL') || CLAUDE_POD_MODEL;
   const modelsToTry = [primaryModel, ...CLAUDE_POD_FALLBACK_MODELS.filter(m => m !== primaryModel)];
 
-  let response = null;
-  let status = 0;
-  let usedModel = primaryModel;
-
-  for (let i = 0; i < modelsToTry.length; i++) {
-    usedModel = modelsToTry[i];
-    const claudePayload = {
-      model: usedModel,
+  const buildClaudeRequest_ = (model, promptText) => ({
+    url: 'https://api.anthropic.com/v1/messages',
+    method: 'post',
+    contentType: 'application/json',
+    headers: {
+      'x-api-key': apiKey,
+      'anthropic-version': ANTHROPIC_API_VERSION
+    },
+    payload: JSON.stringify({
+      model: model,
       max_tokens: 16384,
       system: 'You are a middle school math curriculum generator for Worksheet Maker 2.0. Return ONLY a valid raw JSON array of question objects matching the requested schema, with no markdown fences, no commentary, and no extra text before or after the JSON array.',
       messages: [{ role: 'user', content: promptText }]
-    };
+    }),
+    muteHttpExceptions: true
+  });
 
-    response = UrlFetchApp.fetch('https://api.anthropic.com/v1/messages', {
-      method: 'post',
-      contentType: 'application/json',
-      headers: {
-        'x-api-key': apiKey,
-        'anthropic-version': ANTHROPIC_API_VERSION
-      },
-      payload: JSON.stringify(claudePayload),
-      muteHttpExceptions: true
-    });
-    status = response.getResponseCode();
-    if (status !== 404) break;
+  // Reads one Claude response into question items, or explains why it could not.
+  const readClaudeItems_ = (response) => {
+    const status = response.getResponseCode();
+    if (status !== 200) {
+      return { error: `Claude API Error (${status}): ${response.getContentText().slice(0, 300)}` };
+    }
+    try {
+      const resJson = JSON.parse(response.getContentText());
+      if (resJson.stop_reason === 'max_tokens') {
+        return { error: 'Claude output was truncated at max_tokens before completing the JSON array.' };
+      }
+      if (resJson.stop_reason === 'refusal') {
+        return { error: 'Claude declined to answer this prompt.' };
+      }
+      const candidate = Array.isArray(resJson.content)
+        ? resJson.content.filter(b => b && b.type === 'text' && b.text).map(b => b.text).join('\n').trim()
+        : '';
+      if (!candidate) return { error: 'Claude returned an empty response.' };
+      const parsed = robustParseGeneratedJson_(candidate);
+      const list = Array.isArray(parsed) ? parsed : (parsed.questions || parsed.problems || []);
+      if (!Array.isArray(list) || list.length === 0) {
+        return { error: 'Claude did not return any questions in the expected JSON array format.' };
+      }
+      return { items: list };
+    } catch (e) {
+      return { error: 'Could not read Claude response: ' + (e.message || e) };
+    }
+  };
+
+  // First pass: every day at once. A 404 means the model name is not available, so try the next one.
+  let usedModel = primaryModel;
+  let responses = [];
+  for (let i = 0; i < modelsToTry.length; i++) {
+    usedModel = modelsToTry[i];
+    responses = UrlFetchApp.fetchAll(promptTexts.map(p => buildClaudeRequest_(usedModel, p)));
+    if (!responses.some(r => r.getResponseCode() === 404)) break;
   }
 
-  if (status !== 200) {
-    throw new Error(`Claude API Error (${status}): ${response ? response.getContentText() : 'No response'}`);
-  }
+  const results = responses.map(readClaudeItems_);
 
-  const resJson = JSON.parse(response.getContentText());
-  if (resJson.stop_reason === 'max_tokens') {
-    throw new Error('Claude output was truncated at max_tokens before completing the JSON array.');
-  }
-  const candidate = Array.isArray(resJson.content)
-    ? resJson.content.filter(b => b && b.type === 'text' && b.text).map(b => b.text).join('\n').trim()
-    : '';
-  if (!candidate) {
-    throw new Error('Claude returned an empty response.');
-  }
+  // Second pass: retry failed days once, one at a time (covers rate limits and brief overloads).
+  results.forEach((res, idx) => {
+    if (!res.error) return;
+    try {
+      Utilities.sleep(2000);
+      const req = buildClaudeRequest_(usedModel, promptTexts[idx]);
+      const retry = UrlFetchApp.fetch(req.url, req);
+      results[idx] = readClaudeItems_(retry);
+    } catch (e) {
+      results[idx] = { error: res.error };
+    }
+  });
 
-  const parsed = robustParseGeneratedJson_(candidate);
-  const items = Array.isArray(parsed) ? parsed : (parsed.questions || parsed.problems || []);
-  if (!Array.isArray(items) || items.length === 0) {
-    throw new Error('Claude did not return any questions in the expected JSON array format.');
+  const items = [];
+  const warnings = [];
+  results.forEach((res, idx) => {
+    if (res.error) {
+      warnings.push(`Day ${idx + 1} of ${results.length} was not generated: ${res.error}`);
+    } else {
+      res.items.forEach(item => items.push(item));
+    }
+  });
+  if (items.length === 0) {
+    throw new Error(warnings.length ? warnings[0].replace(/^Day \d+ of \d+ was not generated: /, '') : 'Claude did not return any questions in the expected JSON array format.');
   }
 
   // Group items by assignmentName in chronological order
@@ -3074,6 +3116,7 @@ function handleGenerateAndSavePODWeek_(body) {
     worksheetIds: createdIds,
     shortCodes: createdCodes,
     assignments: createdTitles,
-    folderName: folderName
+    folderName: folderName,
+    warnings: warnings
   };
 }
