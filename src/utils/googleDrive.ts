@@ -331,7 +331,7 @@ export async function trashWorksheetInDrive(
     });
     return;
   } catch (bridgeErr) {
-    if (!accessToken) return;
+    if (!accessToken) throw bridgeErr;
   }
 
   // 2. Fallback to OAuth
@@ -357,7 +357,7 @@ export async function trashWorksheetInDrive(
   }
 
   for (const fileId of fileIdsToTrash) {
-    await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}`, {
+    const res = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}`, {
       method: 'PATCH',
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -365,6 +365,9 @@ export async function trashWorksheetInDrive(
       },
       body: JSON.stringify({ trashed: true }),
     });
+    if (res.status === 401) throw new Error('DRIVE_AUTH_EXPIRED');
+    // 404 means the file is already gone, which is what we wanted
+    if (!res.ok && res.status !== 404) throw new Error(`Drive trash failed (HTTP ${res.status})`);
   }
 }
 

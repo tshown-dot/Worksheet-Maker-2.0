@@ -3,6 +3,7 @@ import { Question, StylePreset, Worksheet } from '../types/worksheet';
 import { supabase } from '../lib/supabase';
 import { generateWorksheetPDF } from '../utils/pdfGenerator';
 import { saveWorksheetToDrive } from '../utils/googleDrive';
+import { deleteWorksheets, describeDriveFailures } from '../utils/deleteWorksheets';
 import {
   MATH6_POD_FOLDER,
   ACCELERATED_POD_FOLDER,
@@ -25,7 +26,8 @@ import {
   Key,
   CheckSquare,
   Square,
-  Loader2
+  Loader2,
+  Trash2
 } from 'lucide-react';
 
 interface AssignmentGroup {
@@ -278,6 +280,40 @@ export const ImportHub: React.FC<ImportHubProps> = ({
       }
     } catch (err: any) {
       alert('Batch print failed: ' + err.message);
+    } finally {
+      setLoadingShelf(false);
+    }
+  };
+
+  const handleDeleteShelf = async (targetIds?: string[]) => {
+    const ids = targetIds || selectedShelfIds;
+    const targets = savedWorksheets.filter((w) => ids.includes(w.id));
+    if (targets.length === 0) return;
+    const label =
+      targets.length === 1
+        ? `"${targets[0].title}" (${targets[0].short_code})`
+        : `${targets.length} selected worksheets`;
+    if (
+      !confirm(
+        `Delete ${label}? This removes the worksheet and answer key, and moves the Google Drive PDFs to Trash.`
+      )
+    )
+      return;
+    setLoadingShelf(true);
+    try {
+      const { deletedIds, driveFailures } = await deleteWorksheets(targets, providerToken);
+      const delSet = new Set(deletedIds);
+      setSavedWorksheets((prev) => prev.filter((w) => !delSet.has(w.id)));
+      setSelectedShelfIds((prev) => prev.filter((id) => !delSet.has(id)));
+      fetchSavedWorksheets();
+      const driveWarning = describeDriveFailures(driveFailures);
+      if (deletedIds.length < targets.length) {
+        alert(`${targets.length - deletedIds.length} worksheet(s) could not be deleted.`);
+      } else if (driveWarning) {
+        alert(driveWarning);
+      }
+    } catch (err: any) {
+      alert('Delete failed: ' + err.message);
     } finally {
       setLoadingShelf(false);
     }
@@ -1006,6 +1042,16 @@ RULES:
                   <Printer className="w-3.5 h-3.5" />
                   <span>Print Both (Student + Key)</span>
                 </button>
+                <button
+                  type="button"
+                  disabled={loadingShelf}
+                  onClick={() => handleDeleteShelf()}
+                  className="px-2.5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-bold flex items-center space-x-1 cursor-pointer disabled:opacity-50"
+                  title="Delete selected worksheets (also moves their Google Drive PDFs to Trash)"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete</span>
+                </button>
               </div>
             </div>
           )}
@@ -1081,14 +1127,25 @@ RULES:
                           <span>Key</span>
                         </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => handleOpenSavedFromShelf(ws.id)}
-                        className="font-bold text-slate-600 hover:text-blue-700 flex items-center space-x-0.5 cursor-pointer"
-                      >
-                        <span>Open</span>
-                        <ArrowRight className="w-3 h-3" />
-                      </button>
+                      <div className="flex items-center space-x-2">
+                        <button
+                          type="button"
+                          disabled={loadingShelf}
+                          onClick={() => handleDeleteShelf([ws.id])}
+                          className="p-1 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition cursor-pointer disabled:opacity-50"
+                          title="Delete worksheet (also moves its Google Drive PDFs to Trash)"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenSavedFromShelf(ws.id)}
+                          className="font-bold text-slate-600 hover:text-blue-700 flex items-center space-x-0.5 cursor-pointer"
+                        >
+                          <span>Open</span>
+                          <ArrowRight className="w-3 h-3" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );

@@ -1,7 +1,8 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../lib/supabase';
 import { Worksheet } from '../types/worksheet';
-import { findWorksheetsDeletedInDrive, trashWorksheetInDrive } from '../utils/googleDrive';
+import { findWorksheetsDeletedInDrive } from '../utils/googleDrive';
+import { deleteWorksheets, describeDriveFailures } from '../utils/deleteWorksheets';
 import { generateBatchWorksheetsPDF } from '../utils/pdfGenerator';
 import {
   FolderOpen,
@@ -307,30 +308,32 @@ export const WorksheetListModal: React.FC<WorksheetListModalProps> = ({
     }
   };
 
+  const runDelete = async (targets: any[]) => {
+    const { deletedIds, driveFailures } = await deleteWorksheets(targets, providerToken);
+    const delSet = new Set(deletedIds);
+    setWorksheets((prev) => prev.filter((w) => !delSet.has(w.id)));
+    setSelectedIds((prev) => prev.filter((id) => !delSet.has(id)));
+    if (deletedIds.length < targets.length) {
+      alert(`${targets.length - deletedIds.length} worksheet(s) could not be deleted.`);
+    }
+    setSyncMessage(
+      describeDriveFailures(driveFailures) ||
+        `🗑️ Deleted ${deletedIds.length} worksheet${deletedIds.length > 1 ? 's' : ''} and moved the Google Drive PDFs to Trash.`
+    );
+  };
+
   const handleDelete = async (wsId: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    const targetWs = worksheets.find((w) => w.id === wsId);
+    if (!targetWs) return;
     if (
       !confirm(
-        'Are you sure you want to delete this worksheet (and move its Google Drive PDFs to Trash)?'
+        `Delete "${targetWs.title}" (${targetWs.short_code})? This removes the worksheet and its answer key, and moves its Google Drive PDFs to Trash.`
       )
     )
       return;
     try {
-      const targetWs = worksheets.find((w) => w.id === wsId);
-      await supabase.from('questions').delete().eq('worksheet_id', wsId);
-      const { error } = await supabase.from('worksheets').delete().eq('id', wsId);
-      if (error) throw error;
-      setWorksheets((prev) => prev.filter((w) => w.id !== wsId));
-      setSelectedIds((prev) => prev.filter((id) => id !== wsId));
-
-      if (targetWs) {
-        trashWorksheetInDrive(
-          providerToken,
-          targetWs.short_code,
-          targetWs.layout_config?.drive_student_file_id,
-          targetWs.layout_config?.drive_key_file_id
-        ).catch((driveErr) => console.warn('Could not trash worksheet in Drive:', driveErr));
-      }
+      await runDelete([targetWs]);
     } catch (err: any) {
       alert('Delete failed: ' + err.message);
     }
@@ -340,29 +343,13 @@ export const WorksheetListModal: React.FC<WorksheetListModalProps> = ({
     if (selectedIds.length === 0) return;
     if (
       !confirm(
-        `Are you sure you want to delete ${selectedIds.length} selected worksheet(s)?`
+        `Delete ${selectedIds.length} selected worksheet(s)? This removes them and their answer keys, and moves their Google Drive PDFs to Trash.`
       )
     )
       return;
     setBatchLoading(true);
     try {
-      const targets = worksheets.filter((w) => selectedIds.includes(w.id));
-      await supabase.from('questions').delete().in('worksheet_id', selectedIds);
-      const { error } = await supabase.from('worksheets').delete().in('id', selectedIds);
-      if (error) throw error;
-
-      const delSet = new Set(selectedIds);
-      setWorksheets((prev) => prev.filter((w) => !delSet.has(w.id)));
-      setSelectedIds([]);
-
-      for (const t of targets) {
-        trashWorksheetInDrive(
-          providerToken,
-          t.short_code,
-          t.layout_config?.drive_student_file_id,
-          t.layout_config?.drive_key_file_id
-        ).catch(() => {});
-      }
+      await runDelete(worksheets.filter((w) => selectedIds.includes(w.id)));
     } catch (err: any) {
       alert('Batch delete failed: ' + err.message);
     } finally {
