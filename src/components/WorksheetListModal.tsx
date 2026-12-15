@@ -20,6 +20,8 @@ import {
   Square,
   Download,
   Layers,
+  Cloud,
+  Check,
 } from 'lucide-react';
 
 interface WorksheetListModalProps {
@@ -804,6 +806,23 @@ export const WorksheetListModal: React.FC<WorksheetListModalProps> = ({
                             <span className="text-xs font-medium px-2 py-0.5 bg-amber-100/70 text-amber-900 border border-amber-200 rounded-md flex items-center space-x-1">
                               <Folder className="w-3 h-3 text-amber-600 inline shrink-0" />
                               <span>{ws.folder_name}</span>
+                            </span>
+                          )}
+                          {ws.layout_config?.drive_student_file_id && ws.layout_config?.drive_key_file_id ? (
+                            <span
+                              className="text-[10px] font-bold px-1.5 py-0.5 bg-emerald-100 text-emerald-800 border border-emerald-200 rounded inline-flex items-center space-x-0.5"
+                              title="Student Copy & Answer Key synced to Google Drive"
+                            >
+                              <Check className="w-2.5 h-2.5" />
+                              <span>Drive</span>
+                            </span>
+                          ) : (
+                            <span
+                              className="text-[10px] font-bold px-1.5 py-0.5 bg-amber-50 text-amber-800 border border-amber-200 rounded inline-flex items-center space-x-0.5"
+                              title="Not yet synced to Google Drive"
+                            >
+                              <Cloud className="w-2.5 h-2.5" />
+                              <span>Not in Drive</span>
                             </span>
                           )}
                           <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">

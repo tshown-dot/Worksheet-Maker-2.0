@@ -193,19 +193,29 @@ export function App() {
     setWorksheet((prev) => ({ ...prev, questions: reindexed }));
   };
 
-  // When questions are imported from the leading ImportHub
+  // When questions are imported from the leading ImportHub (unsaved fallback path)
   const handleHubImport = (
     imported: Question[],
     metadata?: { title?: string; stylePreset?: StylePreset; totalPages?: 1 | 2; folderName?: string }
   ) => {
-    setWorksheet((prev) => ({
-      ...prev,
-      title: metadata?.title || prev.title,
-      style_preset: metadata?.stylePreset || prev.style_preset,
-      folder_name: metadata?.folderName || prev.folder_name,
-      total_pages: metadata?.totalPages || (imported.length > 6 ? 2 : 1),
-      questions: imported,
-    }));
+    setWorksheet((prev) => {
+      const { drive_student_file_id: _s, drive_key_file_id: _k, ...cleanLayout } =
+        prev.layout_config || {};
+      return {
+        ...prev,
+        id: '',
+        short_code: `M${Math.floor(1000 + Math.random() * 9000)}`,
+        title: metadata?.title || 'Untitled Math Worksheet',
+        style_preset: metadata?.stylePreset || prev.style_preset,
+        folder_name: metadata?.folderName || prev.folder_name,
+        total_pages: metadata?.totalPages || (imported.length > 6 ? 2 : 1),
+        layout_config: {
+          ...INITIAL_WORKSHEET.layout_config,
+          ...cleanLayout,
+        },
+        questions: imported,
+      };
+    });
     setViewMode('editor');
   };
 
@@ -516,8 +526,10 @@ export function App() {
             onOpenBlank={() => setViewMode('editor')}
             onOpenSavedList={() => setIsListModalOpen(true)}
             teacherId={user?.id}
+            isSignedIn={Boolean(user)}
             providerToken={effectiveDriveToken}
             onReconnectDrive={handleSignInWithGoogle}
+            onNotifyStatus={updateSaveStatus}
             onDriveFolderSaved={(url) => {
               setDriveFolderUrl(url);
               localStorage.setItem('wm_drive_folder_url', url);

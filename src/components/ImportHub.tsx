@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Question, StylePreset, Worksheet } from '../types/worksheet';
 import { supabase } from '../lib/supabase';
 import { generateWorksheetPDF } from '../utils/pdfGenerator';
@@ -27,13 +27,19 @@ import {
   CheckSquare,
   Square,
   Loader2,
-  Trash2
+  Trash2,
+  Cloud,
+  RefreshCw
 } from 'lucide-react';
 
 interface AssignmentGroup {
   name: string;
   items: any[];
 }
+
+const isSyncedToDrive = (ws: {
+  layout_config?: { drive_student_file_id?: string; drive_key_file_id?: string };
+}) => Boolean(ws?.layout_config?.drive_student_file_id && ws?.layout_config?.drive_key_file_id);
 
 interface ImportHubProps {
   onImportQuestions: (
@@ -45,8 +51,10 @@ interface ImportHubProps {
   onOpenBlank: () => void;
   onOpenSavedList: () => void;
   teacherId?: string | null;
+  isSignedIn?: boolean;
   providerToken?: string | null;
   onReconnectDrive?: () => void;
+  onNotifyStatus?: (type: 'idle' | 'syncing' | 'success' | 'warning', text: string, autoClearMs?: number) => void;
   onDriveFolderSaved?: (url: string) => void;
   onDriveTokenExpired?: () => void;
 }
@@ -58,7 +66,10 @@ export const ImportHub: React.FC<ImportHubProps> = ({
   onOpenBlank,
   onOpenSavedList,
   teacherId,
+  isSignedIn = false,
   providerToken,
+  onReconnectDrive,
+  onNotifyStatus,
   onDriveFolderSaved,
   onDriveTokenExpired,
 }) => {
@@ -85,7 +96,14 @@ export const ImportHub: React.FC<ImportHubProps> = ({
   const [selectedShelfIds, setSelectedShelfIds] = useState<string[]>([]);
   const [loadingShelf, setLoadingShelf] = useState(false);
   const [autoSyncMessage, setAutoSyncMessage] = useState<string>('');
+  const [autoSyncStatusType, setAutoSyncStatusType] = useState<'syncing' | 'success' | 'warning' | 'auth'>('syncing');
   const [isAutoSyncing, setIsAutoSyncing] = useState<boolean>(false);
+  const [pendingAutoSyncIds, setPendingAutoSyncIds] = useState<string[] | null>(null);
+  const [pendingAutoSyncFolder, setPendingAutoSyncFolder] = useState<string | undefined>(undefined);
+  const [failedSyncIds, setFailedSyncIds] = useState<string[]>([]);
+  const [isImportingAndSaving, setIsImportingAndSaving] = useState(false);
+  const autoCatchUpTriggeredRef = useRef(false);
+  const autoSyncRunningRef = useRef(false);
 
   useEffect(() => {
     fetchFolders();
@@ -102,18 +120,80 @@ export const ImportHub: React.FC<ImportHubProps> = ({
         if (folderParam) {
           setShelfFolder(folderParam);
         }
-        runAutoSyncForIds(ids, folderParam || undefined);
+        setPendingAutoSyncIds(ids);
+        setPendingAutoSyncFolder(folderParam || undefined);
       }
     }
   }, []);
 
+  // Phase 1: Complete Ultimate Planner handoff (?autoSyncIds=...) once signed in
+  useEffect(() => {
+    if (!pendingAutoSyncIds || pendingAutoSyncIds.length === 0) return;
+    if (!isSignedIn) {
+      setAutoSyncStatusType('auth');
+      setFailedSyncIds(pendingAutoSyncIds);
+      setAutoSyncMessage(
+        `Sign in with Google to sync ${pendingAutoSyncIds.length} new worksheet${pendingAutoSyncIds.length > 1 ? 's' : ''} from Ultimate Planner to Google Drive.`
+      );
+      return;
+    }
+    if (autoSyncRunningRef.current) return;
+    const idsToRun = pendingAutoSyncIds;
+    const folderToUse = pendingAutoSyncFolder;
+    setPendingAutoSyncIds(null);
+    setPendingAutoSyncFolder(undefined);
+    runAutoSyncForIds(idsToRun, folderToUse);
+  }, [isSignedIn, pendingAutoSyncIds, pendingAutoSyncFolder]);
+
+  // Phase 2: Auto-catch-up any recent (last 7 days) unsynced worksheets when signed in
+  useEffect(() => {
+    if (
+      !isSignedIn ||
+      (pendingAutoSyncIds && pendingAutoSyncIds.length > 0) ||
+      autoSyncRunningRef.current ||
+      autoCatchUpTriggeredRef.current
+    ) {
+      return;
+    }
+    const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    const recentUnsynced = savedWorksheets.filter((w) => {
+      if (isSyncedToDrive(w)) return false;
+      if (!w.created_at) return false;
+      const createdMs = new Date(w.created_at).getTime();
+      return !Number.isNaN(createdMs) && createdMs >= sevenDaysAgo;
+    });
+    if (recentUnsynced.length > 0) {
+      autoCatchUpTriggeredRef.current = true;
+      runAutoSyncForIds(recentUnsynced.map((w) => w.id));
+    }
+  }, [isSignedIn, savedWorksheets, pendingAutoSyncIds]);
+
   const runAutoSyncForIds = async (ids: string[], folderOverride?: string) => {
+    if (ids.length === 0) return;
+    if (!isSignedIn) {
+      setAutoSyncStatusType('auth');
+      setFailedSyncIds(ids);
+      setAutoSyncMessage(
+        `Sign in with Google to generate & sync ${ids.length} worksheet${ids.length > 1 ? 's' : ''} to Google Drive.`
+      );
+      return;
+    }
+    if (autoSyncRunningRef.current) return;
+    autoSyncRunningRef.current = true;
     setIsAutoSyncing(true);
-    setAutoSyncMessage(`⚡ Generating & syncing Student + Answer Key PDFs for ${ids.length} PODs to Google Drive...`);
+    setFailedSyncIds([]);
+    setAutoSyncStatusType('syncing');
+    setAutoSyncMessage(
+      `⚡ Generating & syncing Student + Answer Key PDFs for ${ids.length} worksheet${ids.length > 1 ? 's' : ''} to Google Drive...`
+    );
+    onNotifyStatus?.('syncing', `Syncing ${ids.length} worksheet${ids.length > 1 ? 's' : ''} to Google Drive...`);
+
     try {
       const fullWorksheets = await fetchFullShelfWorksheets(ids);
       await fetchSavedWorksheets();
       let syncedCount = 0;
+      const failedIds: string[] = [];
+      let lastErrorMsg = '';
 
       for (const fullWs of fullWorksheets) {
         try {
@@ -121,37 +201,45 @@ export const ImportHub: React.FC<ImportHubProps> = ({
           const kDoc = await generateWorksheetPDF(fullWs, { isAnswerKey: true });
           const safeTitle = (fullWs.title || 'Worksheet').replace(/[^a-zA-Z0-9]/g, '_');
           const baseName = `${fullWs.short_code}_${safeTitle}`;
-          const targetFolder = fullWs.folder_name || folderOverride || 'Daily Warm-Ups (POD)';
+          const targetFolder = fullWs.folder_name || folderOverride || MATH6_POD_FOLDER;
+          const prevStudentId = fullWs.layout_config?.drive_student_file_id;
+          const prevKeyId = fullWs.layout_config?.drive_key_file_id;
 
           const driveRes = await saveWorksheetToDrive(
             providerToken || null,
             targetFolder,
             sDoc.output('blob'),
             kDoc.output('blob'),
-            baseName
+            baseName,
+            prevStudentId || prevKeyId
+              ? { studentFileId: prevStudentId, keyFileId: prevKeyId }
+              : undefined
           );
 
           if (fullWs.id && (driveRes.studentFileId || driveRes.keyFileId)) {
-            await supabase
+            const { error: updErr } = await supabase
               .from('worksheets')
               .update({
                 layout_config: {
                   ...(fullWs.layout_config || { columns: 2, spacing: 'balanced', track_standards: true }),
-                  drive_student_file_id: driveRes.studentFileId,
-                  drive_key_file_id: driveRes.keyFileId,
+                  drive_student_file_id: driveRes.studentFileId || prevStudentId,
+                  drive_key_file_id: driveRes.keyFileId || prevKeyId,
                 },
               })
               .eq('id', fullWs.id);
+            if (updErr) throw updErr;
           }
           if (driveRes.folderUrl && onDriveFolderSaved) {
             onDriveFolderSaved(driveRes.folderUrl);
           }
           syncedCount++;
           setAutoSyncMessage(
-            `⚡ Synced ${syncedCount}/${fullWorksheets.length} POD PDFs to Google Drive ("${targetFolder}")...`
+            `⚡ Synced ${syncedCount}/${fullWorksheets.length} PDFs to Google Drive ("${targetFolder}")...`
           );
         } catch (dErr: any) {
           console.warn('Auto-sync Drive upload warning:', dErr);
+          failedIds.push(fullWs.id);
+          lastErrorMsg = dErr?.message || 'Drive upload failed';
           if (dErr?.message === 'DRIVE_AUTH_EXPIRED' && onDriveTokenExpired) {
             onDriveTokenExpired();
           }
@@ -159,13 +247,35 @@ export const ImportHub: React.FC<ImportHubProps> = ({
       }
 
       await fetchSavedWorksheets();
-      setIsAutoSyncing(false);
-      setAutoSyncMessage(
-        `✅ All ${fullWorksheets.length} Daily PODs generated, saved, and synced to Google Drive! They are pre-selected below for 1-click printing.`
-      );
+      setFailedSyncIds(failedIds);
+
+      if (fullWorksheets.length === 0) {
+        setAutoSyncStatusType('warning');
+        setAutoSyncMessage('⚠️ Could not load the requested worksheet(s) for Drive sync.');
+        onNotifyStatus?.('warning', 'Could not load worksheets for Drive sync.', 6000);
+      } else if (failedIds.length > 0) {
+        setAutoSyncStatusType('warning');
+        setAutoSyncMessage(
+          `⚠️ Synced ${syncedCount}/${fullWorksheets.length} to Google Drive — ${failedIds.length} failed${
+            lastErrorMsg ? ` (${lastErrorMsg})` : ''
+          }.`
+        );
+        onNotifyStatus?.('warning', `Drive sync incomplete: ${failedIds.length} failed.`, 8000);
+      } else {
+        setAutoSyncStatusType('success');
+        setAutoSyncMessage(
+          `✅ All ${syncedCount} worksheet${syncedCount > 1 ? 's' : ''} (Student + Answer Key PDFs) saved & synced to Google Drive!`
+        );
+        onNotifyStatus?.('success', `Synced ${syncedCount} worksheet${syncedCount > 1 ? 's' : ''} to Google Drive`, 6000);
+      }
     } catch (err: any) {
+      setAutoSyncStatusType('warning');
+      setFailedSyncIds(ids);
+      setAutoSyncMessage(`⚠️ Drive sync error: ${err.message}`);
+      onNotifyStatus?.('warning', `Drive sync error: ${err.message}`, 8000);
+    } finally {
       setIsAutoSyncing(false);
-      setAutoSyncMessage(`⚠️ Auto-sync warning: ${err.message}`);
+      autoSyncRunningRef.current = false;
     }
   };
 
@@ -538,7 +648,217 @@ RULES:
     return 'spiral';
   };
 
-  const handleProcessImport = () => {
+  interface PreparedWorksheetInput {
+    title: string;
+    stylePreset: StylePreset;
+    folderName: string;
+    questions: Question[];
+    totalPages: 1 | 2;
+  }
+
+  const savePreparedWorksheetsToLibraryAndDrive = async (
+    entries: PreparedWorksheetInput[],
+    onProgress?: (msg: string) => void
+  ): Promise<{
+    saved: Worksheet[];
+    driveFailures: { id: string; title: string; message: string }[];
+  }> => {
+    const saved: Worksheet[] = [];
+    const driveFailures: { id: string; title: string; message: string }[] = [];
+
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      onProgress?.(`Saving "${entry.title}" (${i + 1}/${entries.length})...`);
+
+      const code = 'M' + Math.floor(1000 + Math.random() * 9000);
+      const { data: wsData, error: wsError } = await supabase
+        .from('worksheets')
+        .insert({
+          short_code: code,
+          title: entry.title,
+          subject: 'Mathematics',
+          grade_level: '6th Grade',
+          folder_name: entry.folderName,
+          teacher_id: teacherId || null,
+          style_preset: entry.stylePreset,
+          total_pages: entry.totalPages,
+          columns: 2,
+          student_id_digits: 3,
+          track_standards: true,
+          layout_config: { columns: 2, spacing: 'balanced', track_standards: true },
+        })
+        .select('id')
+        .single();
+
+      if (wsError || !wsData?.id) {
+        throw wsError || new Error(`Failed to save "${entry.title}" to library.`);
+      }
+
+      if (entry.questions.length > 0) {
+        const qPayload = entry.questions.map((q) => ({
+          worksheet_id: wsData.id,
+          order_index: q.order_index,
+          page_number: q.page_number,
+          prompt: q.prompt,
+          question_type: q.question_type,
+          options: q.options,
+          correct_answer: q.correct_answer,
+          acceptable_alternatives: q.acceptable_alternatives,
+          points: q.points,
+          rubric_notes: q.rubric_notes,
+          standard: q.standard || null,
+          bounding_box: q.explanation?.trim()
+            ? { ...(q.bounding_box || {}), explanation: q.explanation.trim() }
+            : (q.bounding_box || {}),
+        }));
+        const { error: qErr } = await supabase.from('questions').insert(qPayload);
+        if (qErr) throw qErr;
+      }
+
+      const fullWs: Worksheet = {
+        id: wsData.id,
+        short_code: code,
+        title: entry.title,
+        subject: 'Mathematics',
+        grade_level: '6th Grade',
+        folder_name: entry.folderName,
+        style_preset: entry.stylePreset,
+        total_pages: entry.totalPages,
+        columns: 2,
+        spacing: 'balanced',
+        student_id_digits: 3,
+        track_standards: true,
+        layout_config: {
+          border_style: 'solid',
+          header_style: 'clean',
+          show_dot_grid: false,
+          columns: 2,
+          spacing: 'balanced',
+          show_honor_pledge: false,
+          track_standards: true,
+        },
+        questions: entry.questions,
+      };
+
+      onProgress?.(`Generating & syncing PDFs to Google Drive (${i + 1}/${entries.length})...`);
+      try {
+        const sDoc = await generateWorksheetPDF(fullWs, { isAnswerKey: false });
+        const kDoc = await generateWorksheetPDF(fullWs, { isAnswerKey: true });
+        const baseName = `${code}_${entry.title.replace(/[^a-zA-Z0-9]/g, '_')}`;
+        const driveRes = await saveWorksheetToDrive(
+          providerToken || null,
+          entry.folderName,
+          sDoc.output('blob'),
+          kDoc.output('blob'),
+          baseName
+        );
+        if (driveRes.studentFileId || driveRes.keyFileId) {
+          fullWs.layout_config = {
+            ...fullWs.layout_config,
+            drive_student_file_id: driveRes.studentFileId,
+            drive_key_file_id: driveRes.keyFileId,
+          };
+          const { error: updErr } = await supabase
+            .from('worksheets')
+            .update({
+              layout_config: {
+                columns: 2,
+                spacing: 'balanced',
+                track_standards: true,
+                drive_student_file_id: driveRes.studentFileId,
+                drive_key_file_id: driveRes.keyFileId,
+              },
+            })
+            .eq('id', fullWs.id);
+          if (updErr) throw updErr;
+        }
+        if (driveRes.folderUrl && onDriveFolderSaved) {
+          onDriveFolderSaved(driveRes.folderUrl);
+        }
+      } catch (dErr: any) {
+        console.warn('Drive upload warning:', dErr);
+        driveFailures.push({
+          id: fullWs.id,
+          title: fullWs.title,
+          message: dErr?.message || 'Drive upload failed',
+        });
+        if (dErr?.message === 'DRIVE_AUTH_EXPIRED' && onDriveTokenExpired) {
+          onDriveTokenExpired();
+        }
+      }
+
+      saved.push(fullWs);
+    }
+
+    await fetchSavedWorksheets();
+    return { saved, driveFailures };
+  };
+
+  const reportSaveAndSyncOutcome = (
+    saved: Worksheet[],
+    driveFailures: { id: string; title: string; message: string }[],
+    folderSummary: string
+  ) => {
+    setSelectedShelfIds(saved.map((w) => w.id));
+    if (driveFailures.length > 0) {
+      setFailedSyncIds(driveFailures.map((f) => f.id));
+      setAutoSyncStatusType('warning');
+      setAutoSyncMessage(
+        `⚠️ Saved ${saved.length} worksheet${saved.length > 1 ? 's' : ''} to "${folderSummary}", but ${
+          driveFailures.length
+        } Google Drive upload(s) failed (${driveFailures[0].message}).`
+      );
+      onNotifyStatus?.(
+        'warning',
+        `Saved ${saved.length} — ${driveFailures.length} Drive upload(s) failed`,
+        8000
+      );
+    } else {
+      setFailedSyncIds([]);
+      setAutoSyncStatusType('success');
+      setAutoSyncMessage(
+        `✅ Saved & synced ${saved.length} worksheet${
+          saved.length > 1 ? 's' : ''
+        } (Student + Answer Key PDFs) to "${folderSummary}" in Google Drive!`
+      );
+      onNotifyStatus?.(
+        'success',
+        `Saved & synced ${saved.length} worksheet${saved.length > 1 ? 's' : ''} to Google Drive`,
+        6000
+      );
+    }
+  };
+
+  const importAndSaveSingle = async (entry: PreparedWorksheetInput) => {
+    setIsImportingAndSaving(true);
+    setAutoSyncStatusType('syncing');
+    setFailedSyncIds([]);
+    setAutoSyncMessage(
+      `⚡ Saving "${entry.title}" & syncing Student + Answer Key PDFs to Google Drive...`
+    );
+    onNotifyStatus?.('syncing', `Saving & syncing "${entry.title}"...`);
+    try {
+      const { saved, driveFailures } = await savePreparedWorksheetsToLibraryAndDrive(
+        [entry],
+        (msg) => setAutoSyncMessage(`⚡ ${msg}`)
+      );
+      reportSaveAndSyncOutcome(saved, driveFailures, entry.folderName);
+      setInputText('');
+      setDetectedGroups(null);
+      if (saved[0] && onSelectSavedWorksheet) {
+        onSelectSavedWorksheet(saved[0]);
+      }
+    } catch (err: any) {
+      setAutoSyncStatusType('warning');
+      setAutoSyncMessage(`⚠️ Failed to save "${entry.title}": ${err.message}`);
+      setError(`Could not save worksheet: ${err.message}`);
+      onNotifyStatus?.('warning', `Save failed: ${err.message}`, 8000);
+    } finally {
+      setIsImportingAndSaving(false);
+    }
+  };
+
+  const handleProcessImport = async () => {
     setError(null);
     setDetectedGroups(null);
     const raw = inputText.trim();
@@ -581,17 +901,32 @@ RULES:
         }
 
         // Single assignment
-        const title = items[0]?.assignmentName || undefined;
+        const title = items[0]?.assignmentName || 'Untitled Math Worksheet';
         const stylePreset = inferStylePreset(title, items);
         const targetFolder = resolveWorksheetFolder(title, selectedFolder, stylePreset);
         const { questions, totalPages } = convertRawItemsToQuestions(items);
 
-        onImportQuestions(questions, {
-          title,
-          stylePreset,
-          totalPages,
-          folderName: targetFolder,
-        });
+        if (isSignedIn && onSelectSavedWorksheet) {
+          await importAndSaveSingle({
+            title,
+            stylePreset,
+            folderName: targetFolder,
+            questions,
+            totalPages,
+          });
+        } else {
+          onImportQuestions(questions, {
+            title,
+            stylePreset,
+            totalPages,
+            folderName: targetFolder,
+          });
+          onNotifyStatus?.(
+            'warning',
+            'Opened as unsaved draft — sign in with Google to save & sync to Drive.',
+            6000
+          );
+        }
         return;
       }
     } catch (e: any) {
@@ -637,164 +972,109 @@ RULES:
     }
 
     if (questions.length > 0) {
-      onImportQuestions(questions, { folderName: selectedFolder });
+      const fallbackPreset: StylePreset =
+        selectedFolder === ACCELERATED_POD_FOLDER || selectedFolder === MATH6_POD_FOLDER
+          ? 'pod'
+          : 'spiral';
+      if (isSignedIn && onSelectSavedWorksheet) {
+        await importAndSaveSingle({
+          title: 'Untitled Math Worksheet',
+          stylePreset: fallbackPreset,
+          folderName: selectedFolder,
+          questions,
+          totalPages: questions.length > 6 ? 2 : 1,
+        });
+      } else {
+        onImportQuestions(questions, { folderName: selectedFolder });
+        onNotifyStatus?.(
+          'warning',
+          'Opened as unsaved draft — sign in with Google to save & sync to Drive.',
+          6000
+        );
+      }
     } else {
       setError('Could not parse the pasted text. Please verify the format or copy the AI prompt above.');
     }
   };
 
-  const handleSelectGroup = (group: AssignmentGroup) => {
+  const handleSelectGroup = async (group: AssignmentGroup) => {
     const stylePreset = inferStylePreset(group.name, group.items);
     const targetFolder = resolveWorksheetFolder(group.name, selectedFolder, stylePreset);
     const { questions, totalPages } = convertRawItemsToQuestions(group.items);
 
-    onImportQuestions(questions, {
-      title: group.name,
-      stylePreset,
-      totalPages,
-      folderName: targetFolder,
-    });
+    if (isSignedIn && onSelectSavedWorksheet) {
+      await importAndSaveSingle({
+        title: group.name,
+        stylePreset,
+        folderName: targetFolder,
+        questions,
+        totalPages,
+      });
+    } else {
+      onImportQuestions(questions, {
+        title: group.name,
+        stylePreset,
+        totalPages,
+        folderName: targetFolder,
+      });
+    }
   };
 
-  // One-click batch save all assignments to Supabase! (Plus optional immediate Batch Print)
+  // One-click batch save all assignments to Supabase + Google Drive sequentially!
   const handleSaveAllGroups = async (andPrintMode?: 'student' | 'key' | 'both') => {
     if (!detectedGroups || detectedGroups.length === 0) return;
-    setIsSavingAll(true);
-    setSaveAllMessage(`Saving ${detectedGroups.length} assignments...`);
+    if (!isSignedIn) {
+      setAutoSyncStatusType('auth');
+      setAutoSyncMessage(
+        'Sign in with Google to save imported assignments to your library and Google Drive.'
+      );
+      setError('Please sign in with Google first to save worksheets and sync PDFs to Drive.');
+      return;
+    }
 
-    const savedBatchWorksheets: Worksheet[] = [];
-    const usedFolders = new Set<string>();
+    setError(null);
+    setIsSavingAll(true);
+    setSaveAllMessage(`Saving & syncing ${detectedGroups.length} assignments to Google Drive...`);
+    onNotifyStatus?.('syncing', `Saving & syncing ${detectedGroups.length} assignments...`);
+
+    const entries: PreparedWorksheetInput[] = detectedGroups.map((group) => {
+      const grpPreset = inferStylePreset(group.name, group.items);
+      const targetFolder = resolveWorksheetFolder(group.name, selectedFolder, grpPreset);
+      const { questions, totalPages } = convertRawItemsToQuestions(group.items);
+      return {
+        title: group.name,
+        stylePreset: grpPreset,
+        folderName: targetFolder,
+        questions,
+        totalPages,
+      };
+    });
+
+    const usedFolders = Array.from(new Set(entries.map((e) => e.folderName)));
+    const folderSummary = usedFolders.join(' & ');
 
     try {
-      for (const group of detectedGroups) {
-        const grpPreset = inferStylePreset(group.name, group.items);
-        const targetFolder = resolveWorksheetFolder(group.name, selectedFolder, grpPreset);
-        usedFolders.add(targetFolder);
-        const code = 'M' + Math.floor(1000 + Math.random() * 9000);
-        const { questions, totalPages } = convertRawItemsToQuestions(group.items);
-
-        const { data: wsData, error: wsError } = await supabase
-          .from('worksheets')
-          .insert({
-            short_code: code,
-            title: group.name,
-            subject: 'Mathematics',
-            grade_level: '6th Grade',
-            folder_name: targetFolder,
-            teacher_id: teacherId || null,
-            style_preset: grpPreset,
-            total_pages: totalPages,
-            columns: 2,
-            student_id_digits: 3,
-            track_standards: true,
-            layout_config: { columns: 2, spacing: 'balanced', track_standards: true },
-          })
-          .select('id')
-          .single();
-
-        if (wsError) throw wsError;
-
-        if (wsData && wsData.id) {
-          const qPayload = questions.map((q) => ({
-            worksheet_id: wsData.id,
-            order_index: q.order_index,
-            page_number: q.page_number,
-            prompt: q.prompt,
-            question_type: q.question_type,
-            options: q.options,
-            correct_answer: q.correct_answer,
-            acceptable_alternatives: q.acceptable_alternatives,
-            points: q.points,
-            rubric_notes: q.rubric_notes,
-            standard: q.standard || null,
-            bounding_box: q.explanation?.trim()
-              ? { ...(q.bounding_box || {}), explanation: q.explanation.trim() }
-              : (q.bounding_box || {}),
-          }));
-          await supabase.from('questions').insert(qPayload);
-        }
-
-        const fullWs: Worksheet = {
-          id: wsData?.id || crypto.randomUUID(),
-          short_code: code,
-          title: group.name,
-          subject: 'Mathematics',
-          grade_level: '6th Grade',
-          folder_name: targetFolder,
-          style_preset: grpPreset,
-          total_pages: totalPages,
-          columns: 2,
-          spacing: 'balanced',
-          student_id_digits: 3,
-          track_standards: true,
-          layout_config: {
-            border_style: 'solid',
-            header_style: 'clean',
-            show_dot_grid: false,
-            columns: 2,
-            spacing: 'balanced',
-            show_honor_pledge: false,
-            track_standards: true,
-          },
-          questions,
-        };
-        savedBatchWorksheets.push(fullWs);
-
-        // Non-blocking background sync to Google Drive via permanent Apps Script Bridge
-        (async () => {
-          try {
-            const sDoc = await generateWorksheetPDF(fullWs, { isAnswerKey: false });
-            const kDoc = await generateWorksheetPDF(fullWs, { isAnswerKey: true });
-            const baseName = `${code}_${group.name.replace(/[^a-zA-Z0-9]/g, '_')}`;
-            const driveRes = await saveWorksheetToDrive(
-              providerToken,
-              targetFolder,
-              sDoc.output('blob'),
-              kDoc.output('blob'),
-              baseName
-            );
-            if (wsData?.id && (driveRes.studentFileId || driveRes.keyFileId)) {
-              await supabase
-                .from('worksheets')
-                .update({
-                  layout_config: {
-                    columns: 2,
-                    spacing: 'balanced',
-                    track_standards: true,
-                    drive_student_file_id: driveRes.studentFileId,
-                    drive_key_file_id: driveRes.keyFileId,
-                  },
-                })
-                .eq('id', wsData.id);
-            }
-            if (driveRes.folderUrl && onDriveFolderSaved) {
-              onDriveFolderSaved(driveRes.folderUrl);
-            }
-          } catch (dErr: any) {
-            console.warn('Background Drive upload warning:', dErr);
-            if (dErr?.message === 'DRIVE_AUTH_EXPIRED' && onDriveTokenExpired) {
-              onDriveTokenExpired();
-            }
-          }
-        })();
-      }
-
-      const folderSummary = Array.from(usedFolders).join(' & ');
-      fetchSavedWorksheets();
-      setSaveAllMessage(
-        `🎉 Saved all ${detectedGroups.length} assignments to "${folderSummary}" (syncing PDFs to Google Drive in background)!`
+      const { saved, driveFailures } = await savePreparedWorksheetsToLibraryAndDrive(
+        entries,
+        (msg) => setSaveAllMessage(`⚡ ${msg}`)
       );
+
+      reportSaveAndSyncOutcome(saved, driveFailures, folderSummary);
+      setSaveAllMessage('');
+      setDetectedGroups(null);
+      setInputText('');
+      if (usedFolders.length === 1) {
+        setShelfFolder(usedFolders[0]);
+      }
       setIsSavingAll(false);
 
-      if (andPrintMode && onBatchPrint && savedBatchWorksheets.length > 0) {
-        onBatchPrint(savedBatchWorksheets, andPrintMode);
-      } else {
-        setTimeout(() => {
-          handleSelectGroup(detectedGroups[0]);
-        }, 900);
+      if (andPrintMode && onBatchPrint && saved.length > 0) {
+        onBatchPrint(saved, andPrintMode);
       }
     } catch (err: any) {
-      alert('Save all failed: ' + err.message);
+      setSaveAllMessage('');
+      setError('Save all failed: ' + err.message);
+      onNotifyStatus?.('warning', `Save all failed: ${err.message}`, 8000);
       setIsSavingAll(false);
     }
   };
@@ -912,7 +1192,7 @@ RULES:
                   </span>
                 </div>
                 <div className="mt-3 pt-2 border-t border-slate-100 flex items-center justify-between text-xs font-bold text-blue-600">
-                  <span>Open & Print</span>
+                  <span>{isSignedIn ? 'Save & Open' : 'Open & Print'}</span>
                   <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-1 transition" />
                 </div>
               </div>
@@ -924,30 +1204,69 @@ RULES:
       {/* AUTO-SYNC PROGRESS / COMPLETION BANNER FROM PLANNER */}
       {autoSyncMessage && (
         <div
-          className={`mb-6 p-4 rounded-2xl border-2 flex items-center justify-between gap-3 shadow-sm ${
-            isAutoSyncing
+          className={`mb-6 p-4 rounded-2xl border-2 flex flex-wrap items-center justify-between gap-3 shadow-sm ${
+            autoSyncStatusType === 'syncing'
               ? 'bg-indigo-50 border-indigo-300 text-indigo-900'
+              : autoSyncStatusType === 'warning' || autoSyncStatusType === 'auth'
+              ? 'bg-amber-50 border-amber-300 text-amber-950'
               : 'bg-emerald-50 border-emerald-300 text-emerald-900'
           }`}
         >
           <div className="flex items-center space-x-2.5 text-xs sm:text-sm font-bold">
-            {isAutoSyncing ? <Loader2 className="w-4 h-4 animate-spin shrink-0 text-indigo-600" /> : <Check className="w-4 h-4 shrink-0 text-emerald-600" />}
+            {autoSyncStatusType === 'syncing' ? (
+              <Loader2 className="w-4 h-4 animate-spin shrink-0 text-indigo-600" />
+            ) : autoSyncStatusType === 'warning' || autoSyncStatusType === 'auth' ? (
+              <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
+            ) : (
+              <Check className="w-4 h-4 shrink-0 text-emerald-600" />
+            )}
             <span>{autoSyncMessage}</span>
           </div>
           {!isAutoSyncing && (
-            <button
-              type="button"
-              onClick={() => setAutoSyncMessage('')}
-              className="text-xs font-bold text-slate-500 hover:text-slate-800 cursor-pointer px-2 py-1"
-            >
-              Dismiss
-            </button>
+            <div className="flex items-center space-x-2">
+              {autoSyncStatusType === 'auth' && onReconnectDrive && (
+                <button
+                  type="button"
+                  onClick={onReconnectDrive}
+                  className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold shadow-xs cursor-pointer"
+                >
+                  Sign in with Google
+                </button>
+              )}
+              {autoSyncStatusType !== 'auth' && failedSyncIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => runAutoSyncForIds(failedSyncIds)}
+                  className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold shadow-xs cursor-pointer flex items-center space-x-1"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Retry ({failedSyncIds.length})</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setAutoSyncMessage('');
+                  setFailedSyncIds([]);
+                }}
+                className="text-xs font-bold text-slate-500 hover:text-slate-800 cursor-pointer px-2 py-1"
+              >
+                Dismiss
+              </button>
+            </div>
           )}
         </div>
       )}
 
       {/* QUICK-ACCESS SAVED WORKSHEETS & MULTI-SELECT BATCH PRINT SHELF */}
-      {savedWorksheets.length > 0 && (
+      {savedWorksheets.length > 0 && (() => {
+        const filteredShelfWorksheets = savedWorksheets.filter(
+          (w) => shelfFolder === 'ALL' || (w.folder_name || 'General') === shelfFolder
+        );
+        const unsyncedShelfIds = filteredShelfWorksheets
+          .filter((w) => !isSyncedToDrive(w))
+          .map((w) => w.id);
+        return (
         <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm mb-6 space-y-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
             <div className="flex items-center space-x-2">
@@ -964,7 +1283,20 @@ RULES:
               </div>
             </div>
 
-            <div className="flex items-center space-x-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {unsyncedShelfIds.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isAutoSyncing}
+                  onClick={() => runAutoSyncForIds(unsyncedShelfIds)}
+                  className="px-2.5 py-1.5 text-xs font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded-lg transition cursor-pointer flex items-center space-x-1 disabled:opacity-50"
+                  title="Generate Student + Answer Key PDFs and upload to Google Drive"
+                >
+                  <Cloud className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Sync {unsyncedShelfIds.length} to Drive</span>
+                </button>
+              )}
+
               {/* Folder Filter */}
               <select
                 value={shelfFolder}
@@ -1055,8 +1387,7 @@ RULES:
 
           {/* Grid of recent worksheets */}
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5 max-h-64 overflow-y-auto pr-1">
-            {savedWorksheets
-              .filter((w) => shelfFolder === 'ALL' || (w.folder_name || 'General') === shelfFolder)
+            {filteredShelfWorksheets
               .slice(0, 12)
               .map((ws) => {
                 const isChecked = selectedShelfIds.includes(ws.id);
@@ -1085,12 +1416,35 @@ RULES:
                       </button>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center space-x-1.5 mb-0.5">
-                          <span className="font-mono text-[10px] font-bold px-1.5 py-0.2 bg-blue-100 text-blue-800 rounded">
+                          <span className="font-mono text-[10px] font-bold px-1.5 py-0.2 bg-blue-100 text-blue-800 rounded shrink-0">
                             {ws.short_code}
                           </span>
                           <span className="text-[10px] text-slate-500 truncate">
                             {ws.folder_name || 'General'}
                           </span>
+                          {isSyncedToDrive(ws) ? (
+                            <span
+                              className="inline-flex items-center space-x-0.5 text-[10px] font-bold px-1.5 py-0.2 bg-emerald-100 text-emerald-800 rounded shrink-0 ml-auto"
+                              title="Student Copy & Answer Key PDFs synced to Google Drive"
+                            >
+                              <Check className="w-2.5 h-2.5" />
+                              <span>Drive</span>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isAutoSyncing}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                runAutoSyncForIds([ws.id]);
+                              }}
+                              className="inline-flex items-center space-x-0.5 text-[10px] font-bold px-1.5 py-0.2 bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 rounded shrink-0 ml-auto cursor-pointer disabled:opacity-50"
+                              title="Not synced to Google Drive yet — click to sync now"
+                            >
+                              <Cloud className="w-2.5 h-2.5" />
+                              <span>Sync</span>
+                            </button>
+                          )}
                         </div>
                         <h4 className="font-bold text-xs text-slate-900 group-hover:text-blue-700 truncate">
                           {ws.title}
@@ -1149,7 +1503,8 @@ RULES:
               })}
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* STEP 1: Two Prominent Copy Prompt Action Cards */}
       <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm mb-6 space-y-4">
@@ -1297,11 +1652,21 @@ RULES:
 
         <button
           type="button"
+          disabled={isImportingAndSaving || isSavingAll}
           onClick={handleProcessImport}
-          className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-sm font-bold flex items-center justify-center space-x-2 shadow-md shadow-blue-600/20 transition cursor-pointer"
+          className="w-full py-3.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white rounded-xl text-sm font-bold flex items-center justify-center space-x-2 shadow-md shadow-blue-600/20 transition cursor-pointer"
         >
-          <span>Build My OCR Worksheet</span>
-          <ArrowRight className="w-4 h-4" />
+          {isImportingAndSaving ? (
+            <>
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>Saving & Syncing to Google Drive...</span>
+            </>
+          ) : (
+            <>
+              <span>{isSignedIn ? 'Import & Save Worksheet(s)' : 'Build My OCR Worksheet'}</span>
+              <ArrowRight className="w-4 h-4" />
+            </>
+          )}
         </button>
       </div>
 
