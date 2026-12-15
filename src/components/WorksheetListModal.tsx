@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../lib/supabase';
 import { Worksheet } from '../types/worksheet';
-import { findWorksheetsDeletedInDrive } from '../utils/googleDrive';
+import { findWorksheetsDeletedInDrive, moveWorksheetInDrive } from '../utils/googleDrive';
 import { deleteWorksheets, describeDriveFailures } from '../utils/deleteWorksheets';
 import { generateBatchWorksheetsPDF } from '../utils/pdfGenerator';
 import {
@@ -26,6 +26,7 @@ interface WorksheetListModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSelectWorksheet: (ws: Worksheet) => void;
+  onWorksheetFolderMoved?: (wsId: string, newFolder: string) => void;
   onBatchPrint?: (worksheets: Worksheet[], mode: 'student' | 'key' | 'both') => void;
   onNew: () => void;
   teacherId?: string | null;
@@ -37,6 +38,7 @@ export const WorksheetListModal: React.FC<WorksheetListModalProps> = ({
   isOpen,
   onClose,
   onSelectWorksheet,
+  onWorksheetFolderMoved,
   onBatchPrint,
   onNew,
   teacherId,
@@ -363,6 +365,8 @@ export const WorksheetListModal: React.FC<WorksheetListModalProps> = ({
     e: React.ChangeEvent<HTMLSelectElement>
   ) => {
     e.stopPropagation();
+    const targetWs = worksheets.find((w) => w.id === wsId);
+    const titleLabel = targetWs?.title || targetWs?.short_code || 'worksheet';
     try {
       const { error } = await supabase
         .from('worksheets')
@@ -372,6 +376,26 @@ export const WorksheetListModal: React.FC<WorksheetListModalProps> = ({
       setWorksheets((prev) =>
         prev.map((w) => (w.id === wsId ? { ...w, folder_name: targetFolder } : w))
       );
+      onWorksheetFolderMoved?.(wsId, targetFolder);
+
+      if (targetWs) {
+        setSyncMessage(`Moving "${titleLabel}" to "${targetFolder}" in Google Drive...`);
+        try {
+          await moveWorksheetInDrive(
+            providerToken,
+            targetWs.short_code,
+            targetFolder,
+            targetWs.layout_config?.drive_student_file_id,
+            targetWs.layout_config?.drive_key_file_id
+          );
+          setSyncMessage(`✓ Moved "${titleLabel}" to "${targetFolder}" (Library + Google Drive).`);
+        } catch (driveErr: any) {
+          console.warn('Drive folder move warning:', driveErr);
+          setSyncMessage(
+            `⚠️ Moved "${titleLabel}" in Library, but Google Drive move failed: ${driveErr?.message || 'Unknown error'}`
+          );
+        }
+      }
     } catch (err: any) {
       alert('Move failed: ' + err.message);
     }
@@ -848,7 +872,10 @@ export const WorksheetListModal: React.FC<WorksheetListModalProps> = ({
                         className="text-xs bg-white border border-slate-300 rounded-lg px-2 py-1.5 text-slate-700 font-medium hover:border-amber-400 focus:ring-1 focus:ring-amber-500 cursor-pointer shadow-2xs max-w-[130px]"
                         title="Move to another folder"
                       >
-                        {folders.map((f) => (
+                        {(ws.folder_name && !folders.includes(ws.folder_name)
+                          ? [ws.folder_name, ...folders]
+                          : folders
+                        ).map((f) => (
                           <option key={f} value={f}>
                             📁 {f}
                           </option>

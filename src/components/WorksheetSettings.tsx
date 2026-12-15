@@ -42,17 +42,20 @@ export const WorksheetSettings: React.FC<WorksheetSettingsProps> = ({
         ACCELERATED_POD_FOLDER,
         ...(data ? data.map((f: any) => f.name) : []),
       ]);
-      setFolders(Array.from(baseSet).sort());
+      const sorted = Array.from(baseSet).sort();
+      setFolders(sorted);
+      if (!worksheet.folder_name && sorted.length > 0) {
+        onChange({ folder_name: sorted[0] });
+      }
     } catch {
-      setFolders([
-        ACCELERATED_POD_FOLDER,
-        MATH6_POD_FOLDER,
-        'General',
-        'Unit 1: Number Systems',
-        'Unit 2: Expressions & Equations',
-      ]);
+      setFolders([ACCELERATED_POD_FOLDER, MATH6_POD_FOLDER, 'Spirals']);
     }
   };
+
+  const effectiveFolders =
+    worksheet.folder_name && !folders.includes(worksheet.folder_name)
+      ? [worksheet.folder_name, ...folders]
+      : folders;
 
   const handleCreateFolder = async () => {
     if (!newFolderInput.trim()) return;
@@ -180,11 +183,11 @@ export const WorksheetSettings: React.FC<WorksheetSettingsProps> = ({
             </div>
           ) : (
             <select
-              value={worksheet.folder_name || 'General'}
+              value={worksheet.folder_name || effectiveFolders[0] || MATH6_POD_FOLDER}
               onChange={(e) => onChange({ folder_name: e.target.value })}
               className="w-full px-3 py-2 bg-amber-50/50 border border-amber-200/80 rounded-lg text-sm font-medium text-slate-800 focus:ring-2 focus:ring-amber-500 focus:bg-white transition"
             >
-              {folders.map((f) => (
+              {effectiveFolders.map((f) => (
                 <option key={f} value={f}>
                   📁 {f}
                 </option>

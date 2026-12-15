@@ -127,6 +127,8 @@ function doPost(e) {
     let result = { success: false, error: 'Unknown action: ' + action };
     if (action === 'saveWorksheetToDrive') {
       result = handleDriveBridgeSave_(body);
+    } else if (action === 'moveWorksheetInDrive') {
+      result = handleDriveBridgeMove_(body);
     } else if (action === 'trashWorksheetInDrive') {
       result = handleDriveBridgeTrash_(body);
     } else if (action === 'reconcileDrive') {
@@ -186,19 +188,16 @@ function upsertDriveBridgePdf_(folder, fileName, base64Data) {
 }
 
 /**
- * Saves both Student and Answer Key PDFs into Google Drive / Worksheet Maker / [Folder Name]
- * Automatically routes Accelerated PODs to "Accelerated PODs" and Math 6 PODs to "Math 6 PODs"
+ * Resolves the target subfolder inside Google Drive / Worksheet Maker:
+ * - Honors explicit folder selections (e.g. "Accelerated PODs", "Math 6 PODs", "Spirals", "QuickCheck Quiz")
+ * - Auto-routes generic/unset folders ("", "General", "Daily Warm-Ups (POD)") by filename
  */
 function resolveDriveBridgeFolderName_(rawFolderName, baseFilename) {
-  const folder = String(rawFolderName || 'General').trim() || 'General';
+  const folder = String(rawFolderName || '').trim();
   const name = String(baseFilename || '').trim();
-  const isPodLike =
-    folder === 'Daily Warm-Ups (POD)' ||
-    folder === 'Math 6 PODs' ||
-    folder === 'Accelerated PODs' ||
-    /\bpod\b/i.test(name);
+  const isGenericOrUnset = !folder || folder === 'General' || folder === 'Daily Warm-Ups (POD)';
 
-  if (isPodLike) {
+  if (isGenericOrUnset && /\bpod\b|math[\s_]*6|accel|accelerated/i.test(name)) {
     if (/(accel|accelerated|adv|advanced|honors)/i.test(name)) {
       return 'Accelerated PODs';
     }
@@ -206,7 +205,7 @@ function resolveDriveBridgeFolderName_(rawFolderName, baseFilename) {
       return 'Math 6 PODs';
     }
   }
-  return folder;
+  return folder || 'General';
 }
 
 function handleDriveBridgeSave_(body) {
@@ -218,6 +217,20 @@ function handleDriveBridgeSave_(body) {
   const studentRes = upsertDriveBridgePdf_(subFolder, `${baseFilename}_Student.pdf`, body.studentPdfBase64);
   const keyRes = upsertDriveBridgePdf_(subFolder, `${baseFilename}_AnswerKey.pdf`, body.keyPdfBase64);
 
+  // Trash any previous copies left in another folder when renamed or moved
+  const prevStudentId = String(body.previousStudentFileId || '').trim();
+  if (prevStudentId && (!studentRes || prevStudentId !== studentRes.id)) {
+    try {
+      DriveApp.getFileById(prevStudentId).setTrashed(true);
+    } catch (e) {}
+  }
+  const prevKeyId = String(body.previousKeyFileId || '').trim();
+  if (prevKeyId && (!keyRes || prevKeyId !== keyRes.id)) {
+    try {
+      DriveApp.getFileById(prevKeyId).setTrashed(true);
+    } catch (e) {}
+  }
+
   return {
     success: true,
     folderName: resolvedFolder,
@@ -226,6 +239,75 @@ function handleDriveBridgeSave_(body) {
     keyFileUrl: keyRes ? keyRes.webViewLink : null,
     studentFileId: studentRes ? studentRes.id : null,
     keyFileId: keyRes ? keyRes.id : null
+  };
+}
+
+/**
+ * Moves a worksheet's existing _Student.pdf and _AnswerKey.pdf files into a target Drive folder.
+ */
+function handleDriveBridgeMove_(body) {
+  const rootFolder = getOrCreateDriveBridgeFolder_('Worksheet Maker', DriveApp.getRootFolder());
+  const targetFolderName = String(body.folderName || 'General').trim() || 'General';
+  const targetFolder = getOrCreateDriveBridgeFolder_(targetFolderName, rootFolder);
+  const targetId = targetFolder.getId();
+
+  const movedIds = new Set();
+  let movedCount = 0;
+
+  const tryMoveFile = function(file) {
+    if (!file || file.isTrashed()) return false;
+    const fId = file.getId();
+    if (movedIds.has(fId)) return false;
+    const parents = file.getParents();
+    let alreadyThere = false;
+    while (parents.hasNext()) {
+      if (parents.next().getId() === targetId) {
+        alreadyThere = true;
+        break;
+      }
+    }
+    movedIds.add(fId);
+    if (!alreadyThere) {
+      file.moveTo(targetFolder);
+      movedCount++;
+    }
+    return true;
+  };
+
+  [body.driveStudentFileId, body.driveKeyFileId].filter(Boolean).forEach(function(id) {
+    try {
+      tryMoveFile(DriveApp.getFileById(id));
+    } catch (e) {}
+  });
+
+  // Fallback by shortCode prefix across "Worksheet Maker" folders if IDs were missing
+  const shortCode = String(body.shortCode || '').trim().toUpperCase();
+  if (movedCount === 0 && shortCode) {
+    const prefix = shortCode + '_';
+    const checkFolderFiles = function(folder) {
+      const files = folder.getFiles();
+      while (files.hasNext()) {
+        const f = files.next();
+        if (!f.isTrashed() && f.getName().toUpperCase().indexOf(prefix) === 0) {
+          tryMoveFile(f);
+        }
+      }
+    };
+    checkFolderFiles(rootFolder);
+    const subIter = rootFolder.getFolders();
+    while (subIter.hasNext()) {
+      const sub = subIter.next();
+      if (!sub.isTrashed() && sub.getId() !== targetId) {
+        checkFolderFiles(sub);
+      }
+    }
+  }
+
+  return {
+    success: true,
+    folderName: targetFolder.getName(),
+    folderUrl: targetFolder.getUrl(),
+    movedCount: movedCount
   };
 }
 

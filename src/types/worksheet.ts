@@ -50,6 +50,8 @@ export interface LayoutConfig {
   spacing: SpacingMode;
   show_honor_pledge: boolean;
   track_standards?: boolean;
+  drive_student_file_id?: string;
+  drive_key_file_id?: string;
 }
 
 export interface Worksheet {

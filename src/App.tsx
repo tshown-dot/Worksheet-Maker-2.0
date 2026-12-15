@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { supabase } from './lib/supabase';
 import { Worksheet, Question, StylePreset } from './types/worksheet';
 import { Header } from './components/Header';
@@ -11,16 +11,16 @@ import { AIImportModal } from './components/AIImportModal';
 import { WorksheetListModal } from './components/WorksheetListModal';
 import { generateWorksheetPDF } from './utils/pdfGenerator';
 import { saveWorksheetToDrive, DEFAULT_WORKSHEET_DRIVE_FOLDER_URL } from './utils/googleDrive';
-import { resolveWorksheetFolder } from './utils/worksheetTheme';
+import { MATH6_POD_FOLDER } from './utils/worksheetTheme';
 import { Plus, Eye, Edit3, Sparkles, ArrowLeft } from 'lucide-react';
 
 const INITIAL_WORKSHEET: Worksheet = {
   id: '',
-  short_code: 'ALG-701',
-  folder_name: 'Unit 2: Expressions & Equations',
-  title: 'Unit 3: Two-Step & Multi-Step Equations',
+  short_code: '',
+  folder_name: MATH6_POD_FOLDER,
+  title: 'Untitled Math Worksheet',
   subject: 'Mathematics',
-  grade_level: '7th Grade',
+  grade_level: '6th Grade',
   style_preset: 'spiral',
   total_pages: 1,
   columns: 2,
@@ -45,6 +45,8 @@ export function App() {
   const [activeTab, setActiveTab] = useState<'editor' | 'preview'>('editor');
   const [isSaving, setIsSaving] = useState(false);
   const [saveStatusText, setSaveStatusText] = useState('');
+  const [saveStatusType, setSaveStatusType] = useState<'idle' | 'syncing' | 'success' | 'warning'>('idle');
+  const saveStatusTimerRef = useRef<number | null>(null);
   const [isAIImportOpen, setIsAIImportOpen] = useState(false);
   const [isListModalOpen, setIsListModalOpen] = useState(false);
   const [printIsAnswerKey, setPrintIsAnswerKey] = useState<boolean>(false);
@@ -221,9 +223,30 @@ export function App() {
     });
   };
 
+  const updateSaveStatus = (
+    type: 'idle' | 'syncing' | 'success' | 'warning',
+    text: string,
+    autoClearMs?: number
+  ) => {
+    if (saveStatusTimerRef.current) {
+      window.clearTimeout(saveStatusTimerRef.current);
+      saveStatusTimerRef.current = null;
+    }
+    setSaveStatusType(type);
+    setSaveStatusText(text);
+    if (autoClearMs) {
+      saveStatusTimerRef.current = window.setTimeout(() => {
+        setSaveStatusType('idle');
+        setSaveStatusText('');
+        saveStatusTimerRef.current = null;
+      }, autoClearMs);
+    }
+  };
+
   const handleSaveToSupabase = async () => {
+    if (viewMode !== 'editor') return;
     setIsSaving(true);
-    setSaveStatusText('');
+    updateSaveStatus('idle', '');
     try {
       let wsId = worksheet.id;
       if (!wsId) {
@@ -238,18 +261,14 @@ export function App() {
         }
       }
 
-      const resolvedFolder = resolveWorksheetFolder(
-        worksheet.title,
-        worksheet.folder_name,
-        worksheet.style_preset
-      );
+      const targetFolder = (worksheet.folder_name || '').trim() || MATH6_POD_FOLDER;
 
       const wsPayload = {
         short_code: worksheet.short_code,
         title: worksheet.title,
         subject: worksheet.subject,
         grade_level: worksheet.grade_level,
-        folder_name: resolvedFolder,
+        folder_name: targetFolder,
         teacher_id: user?.id || null,
         style_preset: worksheet.style_preset,
         total_pages: worksheet.total_pages,
@@ -279,7 +298,7 @@ export function App() {
         savedId = data.id;
       }
 
-      setWorksheet((prev) => ({ ...prev, id: savedId, folder_name: resolvedFolder }));
+      setWorksheet((prev) => ({ ...prev, id: savedId, folder_name: targetFolder }));
 
       if (savedId) {
         await supabase.from('questions').delete().eq('worksheet_id', savedId);
@@ -315,14 +334,17 @@ export function App() {
 
       // Immediately release UI Save button — Supabase save is complete!
       setIsSaving(false);
-      setSaveStatusText('Saved to Library! Syncing PDFs to Google Drive...');
+      updateSaveStatus(
+        'syncing',
+        `Saved to Library! Uploading Student + Answer Key PDFs to "${targetFolder}" in Google Drive...`
+      );
 
       // Non-blocking background sync to Google Drive via permanent Apps Script Bridge
       const activeDriveToken = session?.provider_token || providerToken;
       const wsSnapshot: Worksheet = {
         ...worksheet,
         id: savedId || worksheet.id,
-        folder_name: resolvedFolder,
+        folder_name: targetFolder,
       };
       (async () => {
         try {
@@ -334,40 +356,53 @@ export function App() {
 
           const driveRes = await saveWorksheetToDrive(
             activeDriveToken,
-            resolvedFolder,
+            targetFolder,
             studentBlob,
             keyBlob,
-            baseName
+            baseName,
+            {
+              studentFileId: wsSnapshot.layout_config?.drive_student_file_id,
+              keyFileId: wsSnapshot.layout_config?.drive_key_file_id,
+            }
           );
           if (driveRes.folderUrl) {
             setDriveFolderUrl(driveRes.folderUrl);
             localStorage.setItem('wm_drive_folder_url', driveRes.folderUrl);
           }
           if (savedId && (driveRes.studentFileId || driveRes.keyFileId)) {
+            const updatedLayout = {
+              ...wsSnapshot.layout_config,
+              columns: wsSnapshot.columns,
+              spacing: wsSnapshot.spacing,
+              track_standards: wsSnapshot.track_standards !== false,
+              drive_student_file_id: driveRes.studentFileId || wsSnapshot.layout_config?.drive_student_file_id,
+              drive_key_file_id: driveRes.keyFileId || wsSnapshot.layout_config?.drive_key_file_id,
+            };
             await supabase
               .from('worksheets')
-              .update({
-                layout_config: {
-                  ...wsSnapshot.layout_config,
-                  columns: wsSnapshot.columns,
-                  spacing: wsSnapshot.spacing,
-                  track_standards: wsSnapshot.track_standards !== false,
-                  drive_student_file_id: driveRes.studentFileId,
-                  drive_key_file_id: driveRes.keyFileId,
-                },
-              })
+              .update({ layout_config: updatedLayout })
               .eq('id', savedId);
+            setWorksheet((prev) =>
+              prev.id === savedId ? { ...prev, layout_config: updatedLayout } : prev
+            );
           }
-          setSaveStatusText('Saved to Library & Google Drive!');
+          updateSaveStatus(
+            'success',
+            `Saved to "${targetFolder}" (Library + Google Drive)`,
+            8000
+          );
         } catch (driveErr: any) {
           console.warn('Google Drive background sync warning:', driveErr);
           if (driveErr?.message === 'DRIVE_AUTH_EXPIRED') {
             localStorage.removeItem('wm_google_provider_token');
             setProviderToken(null);
           }
-          setSaveStatusText('Saved to Library!');
+          updateSaveStatus(
+            'warning',
+            `Saved to Library, but Google Drive sync failed: ${driveErr?.message || 'Unknown error'}`,
+            12000
+          );
         }
-        setTimeout(() => setSaveStatusText(''), 5000);
       })();
     } catch (err: any) {
       console.error(err);
@@ -459,6 +494,8 @@ export function App() {
         onDownloadKeyPDF={handleDownloadKeyPDF}
         isSaving={isSaving}
         saveStatusText={saveStatusText}
+        saveStatusType={saveStatusType}
+        showEditorActions={viewMode === 'editor'}
         user={user}
         hasDriveToken={Boolean(effectiveDriveToken)}
         driveFolderUrl={driveFolderUrl}
@@ -699,6 +736,9 @@ export function App() {
           setBatchPrintQueue(null);
           setWorksheet(ws);
           setViewMode('editor');
+        }}
+        onWorksheetFolderMoved={(wsId, newFolder) => {
+          setWorksheet((prev) => (prev.id === wsId ? { ...prev, folder_name: newFolder } : prev));
         }}
         onBatchPrint={handleBatchPrint}
         onNew={handleNewWorksheet}

@@ -71,12 +71,9 @@ export const ImportHub: React.FC<ImportHubProps> = ({
 
   // Folder selection state
   const [folders, setFolders] = useState<string[]>([
-    MATH6_POD_FOLDER,
     ACCELERATED_POD_FOLDER,
+    MATH6_POD_FOLDER,
     'Spirals',
-    'Unit 1: Number Systems',
-    'Unit 2: Expressions & Equations',
-    'General',
   ]);
   const [selectedFolder, setSelectedFolder] = useState<string>(MATH6_POD_FOLDER);
   const [isCreatingFolder, setIsCreatingFolder] = useState(false);

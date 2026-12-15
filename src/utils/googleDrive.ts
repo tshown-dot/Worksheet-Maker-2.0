@@ -248,7 +248,8 @@ export async function saveWorksheetToDrive(
   folderName: string,
   studentPdfBlob: Blob,
   keyPdfBlob: Blob,
-  baseFilename: string
+  baseFilename: string,
+  previousFileIds?: { studentFileId?: string; keyFileId?: string }
 ): Promise<{
   folderUrl?: string;
   studentFileUrl?: string;
@@ -269,6 +270,8 @@ export async function saveWorksheetToDrive(
       baseFilename,
       studentPdfBase64,
       keyPdfBase64,
+      previousStudentFileId: previousFileIds?.studentFileId,
+      previousKeyFileId: previousFileIds?.keyFileId,
     });
 
     return {
@@ -309,6 +312,30 @@ export async function saveWorksheetToDrive(
     keyFileUrl: keyResult.webViewLink,
     studentFileId: studentResult.id,
     keyFileId: keyResult.id,
+  };
+}
+
+/**
+ * Moves a worksheet's Google Drive PDFs into a new subfolder under Worksheet Maker.
+ */
+export async function moveWorksheetInDrive(
+  _accessToken: string | null | undefined,
+  shortCode: string,
+  targetFolderName: string,
+  driveStudentFileId?: string,
+  driveKeyFileId?: string
+): Promise<{ folderUrl?: string; movedCount?: number }> {
+  const res = await callGasDriveBridge({
+    action: 'moveWorksheetInDrive',
+    folderName: targetFolderName || 'General',
+    shortCode,
+    driveStudentFileId,
+    driveKeyFileId,
+  });
+
+  return {
+    folderUrl: res.folderUrl || DEFAULT_WORKSHEET_DRIVE_FOLDER_URL,
+    movedCount: res.movedCount,
   };
 }
 
