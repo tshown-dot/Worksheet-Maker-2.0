@@ -1,68 +1,59 @@
 /**
  * ==============================================================================
- * WORKSHEET MAKER 2.0 - HYBRID CLAUDE VISION AI GRADING ENGINE
+ * WORKSHEET MAKER 2.0 - GEMINI VISION AI GRADING ENGINE
  * ==============================================================================
- *
- * Uses Anthropic Claude Haiku 4.5 (`claude-haiku-4-5`, with Sonnet fallback)
- * for fast, cost-effective handwritten math grading, Student ID double-checking,
- * and Assignment Code detection on untagged PDFs.
- *
- * Supports both single-student PDFs and multi-student copier batches, and uses
- * Anthropic's Files API automatically for large PDFs (> 20 MB).
  */
-
-const CLAUDE_GRADE_MODEL = 'claude-haiku-4-5';
-const CLAUDE_GRADE_FALLBACK_MODELS = ['claude-haiku-4-5-20251001', 'claude-sonnet-4-6'];
-const CLAUDE_FAST_MODEL = 'claude-haiku-4-5';
-const CLAUDE_FAST_FALLBACK_MODELS = ['claude-haiku-4-5-20251001', 'claude-sonnet-4-6'];
-const CLAUDE_API_VERSION_ = '2023-06-01';
-const CLAUDE_FILES_BETA_ = 'files-api-2025-04-14';
-
-function modelTier_(modelName) {
-  return /haiku/i.test(String(modelName || '')) ? 'haiku' : 'sonnet';
-}
 
 /**
- * Exact JSON tool schema for forced structured output during math grading.
+ * Sends a scanned worksheet PDF directly to Gemini Vision to extract
+ * each student's ID # (from the unified ID # box), handwritten Name,
+ * Assignment Code, and grade every problem against the official answer key.
+ *
+ * Supports both:
+ *  - Single-student PDF scans (1 or 2 pages)
+ *  - Multi-student batch PDFs scanned at the school copier (many worksheets in 1 PDF)
+ *
+ * @param {Blob} pdfBlob - The PDF file blob from Google Drive
+ * @param {Object|null} manifest - The answer key manifest from Supabase (optional)
+ * @returns {Object} Normalized object containing `{ assignmentCode, submissions: [...] }`
  */
-const CLAUDE_GRADING_TOOL_SCHEMA = {
-  type: 'object',
+const GEMINI_MODEL = 'gemini-3.8-flash';
+const FALLBACK_MODELS = ['gemini-flash-latest', 'gemini-2.5-flash'];
+
+/**
+ * The exact reply shape Gemini must use when grading, so the format no longer
+ * depends on an example in the prompt (example values used to leak into results).
+ */
+const GRADING_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
   properties: {
-    assignmentCode: { type: 'string' },
-    assignmentTitle: { type: 'string' },
+    assignmentCode: { type: 'STRING' },
+    assignmentTitle: { type: 'STRING' },
     submissions: {
-      type: 'array',
+      type: 'ARRAY',
       items: {
-        type: 'object',
+        type: 'OBJECT',
         properties: {
-          studentId: { type: 'string' },
-          studentName: { type: 'string' },
-          assignmentCode: { type: 'string' },
-          assignmentTitle: { type: 'string' },
-          confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
+          studentId: { type: 'STRING' },
+          studentName: { type: 'STRING' },
+          assignmentCode: { type: 'STRING' },
+          assignmentTitle: { type: 'STRING' },
+          confidence: { type: 'STRING', enum: ['high', 'medium', 'low'] },
           questions: {
-            type: 'array',
+            type: 'ARRAY',
             items: {
-              type: 'object',
+              type: 'OBJECT',
               properties: {
-                orderIndex: { type: 'integer' },
-                standard: { type: 'string' },
-                studentAnswer: { type: 'string' },
-                workShown: { type: 'string' },
-                isCorrect: { type: 'boolean' },
-                pointsEarned: { type: 'number' },
-                pointsPossible: { type: 'number' },
-                feedback: { type: 'string' }
+                orderIndex: { type: 'INTEGER' },
+                standard: { type: 'STRING' },
+                studentAnswer: { type: 'STRING' },
+                workShown: { type: 'STRING' },
+                isCorrect: { type: 'BOOLEAN' },
+                pointsEarned: { type: 'NUMBER' },
+                pointsPossible: { type: 'NUMBER' },
+                feedback: { type: 'STRING' }
               },
-              required: [
-                'orderIndex',
-                'studentAnswer',
-                'workShown',
-                'isCorrect',
-                'pointsEarned',
-                'pointsPossible',
-                'feedback'
-              ]
+              required: ['orderIndex', 'studentAnswer', 'workShown', 'isCorrect', 'pointsEarned', 'pointsPossible', 'feedback']
             }
           }
         },
@@ -74,18 +65,70 @@ const CLAUDE_GRADING_TOOL_SCHEMA = {
 };
 
 /**
- * Exact JSON tool schema for the independent Student ID double-check pass (Haiku).
+ * Price of the grading model in US dollars per million tokens, used only for
+ * the cost estimate shown after grading. These are the reported Gemini 3.8
+ * Flash rates through Dec 31, 2026 (expected to double on Jan 1, 2027).
+ * Override without editing code by setting the Script Properties
+ * GEMINI_PRICE_INPUT_PER_MILLION and GEMINI_PRICE_OUTPUT_PER_MILLION.
  */
-const CLAUDE_ID_CHECK_TOOL_SCHEMA = {
-  type: 'object',
+const GEMINI_PRICE_INPUT_PER_MILLION = 0.75;
+const GEMINI_PRICE_OUTPUT_PER_MILLION = 3.75;
+
+// Tokens used by Gemini calls during the current run (reset when grading starts)
+var GEMINI_USAGE_ = { calls: 0, inputTokens: 0, outputTokens: 0 };
+
+function resetGeminiUsage_() {
+  GEMINI_USAGE_ = { calls: 0, inputTokens: 0, outputTokens: 0 };
+}
+
+/**
+ * Adds one reply's token counts to the running total. Output includes the
+ * model's hidden "thinking" tokens, which are billed at the output rate.
+ */
+function recordGeminiUsage_(usageMetadata) {
+  const usage = usageMetadata || {};
+  GEMINI_USAGE_.calls++;
+  GEMINI_USAGE_.inputTokens += Number(usage.promptTokenCount) || 0;
+  GEMINI_USAGE_.outputTokens += (Number(usage.candidatesTokenCount) || 0) + (Number(usage.thoughtsTokenCount) || 0);
+}
+
+/**
+ * One-line summary of what the current run's Gemini calls cost, or '' if none ran.
+ */
+function describeGeminiUsage_() {
+  if (GEMINI_USAGE_.calls === 0) return '';
+  const props = PropertiesService.getScriptProperties();
+  const priceIn = Number(props.getProperty('GEMINI_PRICE_INPUT_PER_MILLION')) || GEMINI_PRICE_INPUT_PER_MILLION;
+  const priceOut = Number(props.getProperty('GEMINI_PRICE_OUTPUT_PER_MILLION')) || GEMINI_PRICE_OUTPUT_PER_MILLION;
+  const withCommas = n => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+
+  if (GEMINI_USAGE_.inputTokens + GEMINI_USAGE_.outputTokens === 0) {
+    return `💲 AI usage: ${GEMINI_USAGE_.calls} request(s); Gemini did not report token counts, so no cost estimate.`;
+  }
+
+  const dollars = (GEMINI_USAGE_.inputTokens * priceIn + GEMINI_USAGE_.outputTokens * priceOut) / 1000000;
+  const cents = dollars * 100;
+  const costText = cents < 1 ? 'under 1¢' : (cents < 100 ? `about ${Math.round(cents)}¢` : `about $${dollars.toFixed(2)}`);
+  return `💲 AI cost for this run: ${costText} (${withCommas(GEMINI_USAGE_.inputTokens)} tokens in, ${withCommas(GEMINI_USAGE_.outputTokens)} out, ${GEMINI_USAGE_.calls} request(s), priced at $${priceIn} / $${priceOut} per million).`;
+}
+
+/**
+ * Above this size a PDF is uploaded to Gemini's file service instead of being
+ * sent inside the request (inline requests are size-limited, and base64 adds a third).
+ */
+const INLINE_PDF_MAX_BYTES = 14 * 1024 * 1024;
+
+/**
+ * Reply shape for the ID check: each student's ID, in page order.
+ */
+const ID_CHECK_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
   properties: {
     students: {
-      type: 'array',
+      type: 'ARRAY',
       items: {
-        type: 'object',
-        properties: {
-          studentId: { type: 'string' }
-        },
+        type: 'OBJECT',
+        properties: { studentId: { type: 'STRING' } },
         required: ['studentId']
       }
     }
@@ -93,229 +136,97 @@ const CLAUDE_ID_CHECK_TOOL_SCHEMA = {
   required: ['students']
 };
 
-/**
- * Exact JSON tool schema for detecting assignment codes on unnamed PDFs (Haiku).
- */
-const CLAUDE_IDENTIFY_TOOL_SCHEMA = {
-  type: 'object',
-  properties: {
-    worksheets: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          assignmentCode: { type: 'string' },
-          assignmentTitle: { type: 'string' }
-        },
-        required: ['assignmentCode', 'assignmentTitle']
-      }
-    }
-  },
-  required: ['worksheets']
-};
-
-/**
- * Published Anthropic API rates in US dollars per million tokens.
- * Override without editing code via Script Properties:
- *   CLAUDE_SONNET_PRICE_INPUT_PER_MILLION, CLAUDE_SONNET_PRICE_OUTPUT_PER_MILLION,
- *   CLAUDE_HAIKU_PRICE_INPUT_PER_MILLION,  CLAUDE_HAIKU_PRICE_OUTPUT_PER_MILLION
- */
-const CLAUDE_SONNET_PRICE_IN = 3.00;
-const CLAUDE_SONNET_PRICE_OUT = 15.00;
-const CLAUDE_SONNET_PRICE_CACHE_WRITE = 3.75;
-const CLAUDE_SONNET_PRICE_CACHE_READ = 0.30;
-
-const CLAUDE_HAIKU_PRICE_IN = 1.00;
-const CLAUDE_HAIKU_PRICE_OUT = 5.00;
-const CLAUDE_HAIKU_PRICE_CACHE_WRITE = 1.25;
-const CLAUDE_HAIKU_PRICE_CACHE_READ = 0.10;
-
-// Tokens used by Claude calls during the current run (reset when grading starts)
-var CLAUDE_USAGE_ = {
-  sonnet: { calls: 0, input: 0, output: 0, cacheWrite: 0, cacheRead: 0 },
-  haiku: { calls: 0, input: 0, output: 0, cacheWrite: 0, cacheRead: 0 }
-};
-
-function resetClaudeUsage_() {
-  CLAUDE_USAGE_ = {
-    sonnet: { calls: 0, input: 0, output: 0, cacheWrite: 0, cacheRead: 0 },
-    haiku: { calls: 0, input: 0, output: 0, cacheWrite: 0, cacheRead: 0 }
-  };
-}
-
-// Legacy alias kept for any callers referencing the old name
-const resetGeminiUsage_ = resetClaudeUsage_;
-
-/**
- * Adds one Claude response's token counts to the hybrid Sonnet + Haiku totals.
- */
-function recordClaudeUsage_(tier, usage) {
-  const bucket = (tier === 'haiku') ? CLAUDE_USAGE_.haiku : CLAUDE_USAGE_.sonnet;
-  const u = usage || {};
-  bucket.calls++;
-  bucket.input += Number(u.input_tokens) || 0;
-  bucket.output += Number(u.output_tokens) || 0;
-  bucket.cacheWrite += Number(u.cache_creation_input_tokens) || 0;
-  bucket.cacheRead += Number(u.cache_read_input_tokens) || 0;
-}
-
-/**
- * One-line summary of what the current run's hybrid Claude calls cost, or '' if none ran.
- */
-function describeClaudeUsage_() {
-  const s = CLAUDE_USAGE_.sonnet;
-  const h = CLAUDE_USAGE_.haiku;
-  const totalCalls = s.calls + h.calls;
-  if (totalCalls === 0) return '';
-
+function getGeminiSettings_() {
   const props = PropertiesService.getScriptProperties();
-  const sInRate = Number(props.getProperty('CLAUDE_SONNET_PRICE_INPUT_PER_MILLION')) || CLAUDE_SONNET_PRICE_IN;
-  const sOutRate = Number(props.getProperty('CLAUDE_SONNET_PRICE_OUTPUT_PER_MILLION')) || CLAUDE_SONNET_PRICE_OUT;
-  const hInRate = Number(props.getProperty('CLAUDE_HAIKU_PRICE_INPUT_PER_MILLION')) || CLAUDE_HAIKU_PRICE_IN;
-  const hOutRate = Number(props.getProperty('CLAUDE_HAIKU_PRICE_OUTPUT_PER_MILLION')) || CLAUDE_HAIKU_PRICE_OUT;
-
-  const sonnetDollars = (
-    s.input * sInRate +
-    s.output * sOutRate +
-    s.cacheWrite * CLAUDE_SONNET_PRICE_CACHE_WRITE +
-    s.cacheRead * CLAUDE_SONNET_PRICE_CACHE_READ
-  ) / 1000000;
-
-  const haikuDollars = (
-    h.input * hInRate +
-    h.output * hOutRate +
-    h.cacheWrite * CLAUDE_HAIKU_PRICE_CACHE_WRITE +
-    h.cacheRead * CLAUDE_HAIKU_PRICE_CACHE_READ
-  ) / 1000000;
-
-  const totalDollars = sonnetDollars + haikuDollars;
-  const cents = totalDollars * 100;
-  const totalTokens = s.input + s.output + s.cacheWrite + s.cacheRead + h.input + h.output + h.cacheWrite + h.cacheRead;
-  if (totalTokens === 0) {
-    return `💲 AI usage: ${totalCalls} Claude request(s); token counts were not reported.`;
-  }
-
-  const withCommas = n => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-  const costText = cents < 1 ? 'under 1¢' : (cents < 100 ? `about ${Math.round(cents)}¢` : `about $${totalDollars.toFixed(2)}`);
-
-  const breakdown = [];
-  if (s.calls > 0) {
-    breakdown.push(`Sonnet: ${withCommas(s.input + s.cacheWrite + s.cacheRead)} in / ${withCommas(s.output)} out`);
-  }
-  if (h.calls > 0) {
-    breakdown.push(`Haiku: ${withCommas(h.input + h.cacheWrite + h.cacheRead)} in / ${withCommas(h.output)} out`);
-  }
-
-  return `💲 Claude cost for this run: ${costText} (${breakdown.join('; ')}; ${totalCalls} request(s)).`;
-}
-
-// Legacy alias kept for any callers referencing the old name
-const describeGeminiUsage_ = describeClaudeUsage_;
-
-/**
- * PDFs up to 20 MB travel inline as base64 documents (~26.7 MB encoded, under
- * Anthropic's 32 MB request limit). Larger PDFs are uploaded once via the
- * Anthropic Files API and referenced by file_id.
- */
-const INLINE_PDF_MAX_BYTES = 20 * 1024 * 1024;
-
-function getClaudeGraderSettings_() {
-  const props = PropertiesService.getScriptProperties();
-  const apiKey = String(props.getProperty('ANTHROPIC_API_KEY') || '').trim();
+  const apiKey = props.getProperty('GEMINI_API_KEY');
   if (!apiKey) {
-    throw new Error("Claude API Key is not set. Please go to '📐 Math Autograder ➔ ⚙️ Set Claude API Key'.");
+    throw new Error("Gemini API Key is not set. Please go to '📐 Math Autograder ➔ ⚙️ Set Gemini API Key'.");
   }
   return {
     apiKey: apiKey,
-    gradeModel: String(props.getProperty('CLAUDE_GRADER_MODEL') || CLAUDE_GRADE_MODEL).trim(),
-    fastModel: String(props.getProperty('CLAUDE_FAST_MODEL') || CLAUDE_FAST_MODEL).trim(),
-    // Independent ID double-check (Haiku) is on unless ID_CHECK is set to "off"
+    model: props.getProperty('GEMINI_MODEL') || GEMINI_MODEL,
+    // The ID check is on unless the Script Property ID_CHECK is set to "off"
     idCheck: String(props.getProperty('ID_CHECK') || 'on').trim().toLowerCase() !== 'off'
   };
 }
 
 /**
- * Gets a scanned PDF ready to send to Claude, once per file. Small PDFs travel
- * inline with prompt caching enabled; large ones (> 20 MB) are uploaded once
- * via the Anthropic Files API and deleted when release() runs.
- * @returns {{block: Object, usesFilesApi: boolean, release: Function}}
+ * Gets a scanned PDF ready to send to Gemini, once per file. Small PDFs travel
+ * inside each request; large ones are uploaded once and referenced by address.
+ * Call release() when finished so an uploaded copy is deleted.
+ * @returns {{part: Object, release: Function}}
  */
-function preparePdfForClaude_(pdfBlob) {
-  const settings = getClaudeGraderSettings_();
+function preparePdfForGemini_(pdfBlob) {
+  const settings = getGeminiSettings_();
   const bytes = pdfBlob.getBytes();
   if (bytes.length <= INLINE_PDF_MAX_BYTES) {
     return {
-      block: {
-        type: 'document',
-        source: {
-          type: 'base64',
-          media_type: 'application/pdf',
-          data: Utilities.base64Encode(bytes)
-        },
-        cache_control: { type: 'ephemeral' }
-      },
-      usesFilesApi: false,
+      part: { inlineData: { mimeType: 'application/pdf', data: Utilities.base64Encode(bytes) } },
       release: function() {}
     };
   }
-  const uploadedId = uploadPdfToClaude_(settings.apiKey, pdfBlob);
+  const uploaded = uploadPdfToGemini_(settings.apiKey, bytes, pdfBlob.getName() || 'scan.pdf');
   return {
-    block: {
-      type: 'document',
-      source: {
-        type: 'file',
-        file_id: uploadedId
-      },
-      cache_control: { type: 'ephemeral' }
-    },
-    usesFilesApi: true,
-    release: function() { deleteClaudeFile_(settings.apiKey, uploadedId); }
+    part: { fileData: { mimeType: 'application/pdf', fileUri: uploaded.uri } },
+    release: function() { deleteGeminiFile_(settings.apiKey, uploaded.name); }
   };
 }
 
 /**
- * Uploads a large PDF (> 20 MB) to the Anthropic Files API via multipart form data.
+ * Uploads a PDF to the Gemini Files API (resumable upload) and waits until
+ * Gemini has finished processing it.
  */
-function uploadPdfToClaude_(apiKey, pdfBlob) {
-  const safeName = String((pdfBlob.getName && pdfBlob.getName()) || 'scan.pdf').slice(0, 120);
-  const fileBlob = pdfBlob.setName ? pdfBlob.setName(safeName) : pdfBlob;
-  const resp = UrlFetchApp.fetch('https://api.anthropic.com/v1/files', {
+function uploadPdfToGemini_(apiKey, bytes, displayName) {
+  const start = UrlFetchApp.fetch(`https://generativelanguage.googleapis.com/upload/v1beta/files?key=${apiKey}`, {
     method: 'post',
+    contentType: 'application/json',
     headers: {
-      'x-api-key': apiKey,
-      'anthropic-version': CLAUDE_API_VERSION_,
-      'anthropic-beta': CLAUDE_FILES_BETA_
+      'X-Goog-Upload-Protocol': 'resumable',
+      'X-Goog-Upload-Command': 'start',
+      'X-Goog-Upload-Header-Content-Length': String(bytes.length),
+      'X-Goog-Upload-Header-Content-Type': 'application/pdf'
     },
-    payload: {
-      file: fileBlob
-    },
+    payload: JSON.stringify({ file: { display_name: String(displayName).slice(0, 120) } }),
     muteHttpExceptions: true
   });
-  const code = resp.getResponseCode();
-  if (code !== 200 && code !== 201) {
-    throw new Error(`Could not upload large PDF to Claude Files API (Status ${code}): ${resp.getContentText().slice(0, 250)}`);
+  const startHeaders = start.getAllHeaders();
+  const uploadUrlKey = Object.keys(startHeaders).filter(k => k.toLowerCase() === 'x-goog-upload-url')[0];
+  if (start.getResponseCode() !== 200 || !uploadUrlKey) {
+    throw new Error(`Could not start uploading the large PDF to Gemini (Status ${start.getResponseCode()}): ${start.getContentText().slice(0, 200)}`);
   }
-  const parsed = JSON.parse(resp.getContentText() || '{}');
-  if (!parsed.id) {
-    throw new Error('Claude Files API did not return a file ID for the uploaded PDF.');
+
+  const upload = UrlFetchApp.fetch(startHeaders[uploadUrlKey], {
+    method: 'post',
+    contentType: 'application/pdf',
+    headers: {
+      'X-Goog-Upload-Offset': '0',
+      'X-Goog-Upload-Command': 'upload, finalize'
+    },
+    payload: bytes,
+    muteHttpExceptions: true
+  });
+  if (upload.getResponseCode() !== 200) {
+    throw new Error(`Uploading the large PDF to Gemini failed (Status ${upload.getResponseCode()}): ${upload.getContentText().slice(0, 200)}`);
   }
-  return parsed.id;
+
+  let file = JSON.parse(upload.getContentText()).file || {};
+  for (let waited = 0; file.state === 'PROCESSING' && waited < 90000; waited += 3000) {
+    Utilities.sleep(3000);
+    const check = UrlFetchApp.fetch(`https://generativelanguage.googleapis.com/v1beta/${file.name}?key=${apiKey}`, { muteHttpExceptions: true });
+    if (check.getResponseCode() === 200) file = JSON.parse(check.getContentText());
+  }
+  if (!file.uri || (file.state && file.state !== 'ACTIVE')) {
+    throw new Error(`Gemini could not process the large PDF (state: ${file.state || 'unknown'}).`);
+  }
+  return { uri: file.uri, name: file.name };
 }
 
-function deleteClaudeFile_(apiKey, fileId) {
-  if (!fileId) return;
+function deleteGeminiFile_(apiKey, name) {
+  if (!name) return;
   try {
-    UrlFetchApp.fetch(`https://api.anthropic.com/v1/files/${encodeURIComponent(fileId)}`, {
-      method: 'delete',
-      headers: {
-        'x-api-key': apiKey,
-        'anthropic-version': CLAUDE_API_VERSION_,
-        'anthropic-beta': CLAUDE_FILES_BETA_
-      },
-      muteHttpExceptions: true
-    });
+    UrlFetchApp.fetch(`https://generativelanguage.googleapis.com/v1beta/${name}?key=${apiKey}`, { method: 'delete', muteHttpExceptions: true });
   } catch (e) {
-    console.warn('Could not delete uploaded PDF from Claude Files API:', e);
+    console.warn('Could not delete uploaded PDF from Gemini (it expires on its own in 48 hours):', e);
   }
 }
 
@@ -350,14 +261,14 @@ For each question on the student's worksheet:
 - Mathematical Equivalence: Accept mathematically equivalent answers (for example a decimal and its equal fraction, or an answer with and without "x =") unless the prompt or rubric explicitly requires a specific form (such as simplest fraction form).
 
 SCRATCH WORK & PARTIAL CREDIT (apply to EVERY question, not only correct ones):
-- The scratch work in the open workspace above the answer box is part of the student's answer. Read it for every question BEFORE deciding the score, and describe what you saw in "workShown" in AT MOST 8 words (for example "set up equation, divided both sides"). Use "no work shown" only when the workspace is truly empty.
+- The scratch work in the open workspace above the answer box is part of the student's answer. Read it for every question BEFORE deciding the score, and describe what you saw in "workShown" in a few words (for example which steps or calculations are written). Use "no work shown" only when the workspace is truly empty.
 - Full credit: the final answer is correct or mathematically equivalent.
 - Answer outside the box: if the "FINAL ANSWER" box is empty but the student clearly reached a final answer in the workspace (for example it is circled, boxed, underlined, or is the last line of the work), treat that as the student's final answer. Record it in "studentAnswer", say in the feedback that it was found in the work area, and give full credit if it is correct. Only report a blank answer when no final answer appears anywhere for that question.
 - Partial credit: when the final answer is wrong, incomplete or blank, go through the question's rubric notes one step at a time and award the points for every step the student's work clearly shows done correctly. For example, on a 2-point question whose rubric gives 1 point for the setup and 1 point for the result, a correct setup followed by a calculation slip earns 1 point.
 - Award a rubric step only for something the student actually wrote. If a step describes what the student should recognise or understand, give the point only when the written work or the answer shows it. Never give a point merely because a number from the question was left unchanged or copied; the answer must also show the change the question asks for.
 - If a question has no rubric notes, award up to half of its points when the work shows a correct method that went wrong through a small calculation, sign or copying slip.
 - Do not award partial credit for a wrong answer with no supporting work, and never give more than the question's points.
-- Diagnostic Feedback (KEEP IT SHORT, output length is limited): for a full-credit question, "feedback" must be exactly "Correct [STANDARD]". For any other question write ONE short sentence (max 20 words) saying which steps were earned and where the work went wrong, ending with the standard code in square brackets.
+- Diagnostic Feedback: Provide a concise, constructive note saying which steps were earned and where the work went wrong, ending with the question's standard code in square brackets.
 
 CONFIDENCE ("confidence"), one value per student:
 - "high": the Student ID and every answer were clearly legible.
@@ -374,6 +285,7 @@ Each question has "orderIndex" (number), "standard", "studentAnswer", "workShown
 
   manifests.forEach(manifest => {
     const wsInfo = manifest.worksheet || {};
+    // Only the fields the grader needs; layout data would just be noise
     const keyForPrompt = (manifest.questions || []).map(q => ({
       order_index: q.order_index,
       page_number: q.page_number,
@@ -393,7 +305,7 @@ Each question has "orderIndex" (number), "standard", "studentAnswer", "workShown
 }
 
 /**
- * Instructions for the independent Haiku ID check: read each student's ID and nothing else.
+ * Instructions for the ID check: read each student's ID and nothing else.
  */
 function buildIdCheckPrompt_() {
   return `This PDF contains one or more students' printed math worksheets. A student's worksheet may have several pages; only its first page has the header.
@@ -402,52 +314,33 @@ Read nothing else. Output ONLY valid JSON: { "students": [ { "studentId": "" } ]
 }
 
 /**
- * Grades a scanned PDF using Hybrid Claude Vision:
- *  - Claude Sonnet grades student work against the Supabase answer key(s).
- *  - Claude Haiku runs in parallel (when ID check is on) to independently verify Student IDs.
+ * Grades a scanned PDF against one or more answer keys.
+ * When the ID check is on, a second request that reads only the student IDs is
+ * sent at the same moment, and any paper whose ID it reads differently is
+ * marked for review. Answers are read once.
  *
- * @param {Blob|{block: Object, usesFilesApi: boolean, release: Function}} pdf
- * @param {Object|Object[]} manifestOrList
+ * @param {Blob|{part: Object}} pdf - the PDF, or the result of preparePdfForGemini_
+ * @param {Object|Object[]} manifestOrList - answer key manifest(s) from Supabase
  * @returns {Object} `{ assignmentCode, assignmentTitle, submissions, notes }`
  */
-function gradeWorksheetWithClaude(pdf, manifestOrList) {
+function gradeWorksheetWithGemini(pdf, manifestOrList) {
   requireTeacher_();
-  const settings = getClaudeGraderSettings_();
+  const settings = getGeminiSettings_();
   const manifests = (Array.isArray(manifestOrList) ? manifestOrList : [manifestOrList]).filter(Boolean);
 
-  const prepared = pdf && pdf.block ? pdf : preparePdfForClaude_(pdf);
+  const prepared = pdf && pdf.part ? pdf : preparePdfForGemini_(pdf);
   try {
-    const jobs = [
-      {
-        tier: modelTier_(settings.gradeModel),
-        model: settings.gradeModel,
-        fallbackModels: CLAUDE_GRADE_FALLBACK_MODELS,
-        maxTokens: 32000,
-        promptText: buildGradingPrompt_(manifests),
-        toolName: 'submit_grading_results',
-        toolDescription: 'Submit structured grading results for all student worksheets in this PDF.',
-        toolSchema: CLAUDE_GRADING_TOOL_SCHEMA
-      }
-    ];
+    const jobs = [{ promptText: buildGradingPrompt_(manifests), schema: GRADING_RESPONSE_SCHEMA }];
     if (settings.idCheck) {
-      jobs.push({
-        tier: modelTier_(settings.fastModel),
-        model: settings.fastModel,
-        fallbackModels: CLAUDE_FAST_FALLBACK_MODELS,
-        maxTokens: 4096,
-        promptText: buildIdCheckPrompt_(),
-        toolName: 'submit_student_ids',
-        toolDescription: 'Submit the list of student ID numbers read from each worksheet header in page order.',
-        toolSchema: CLAUDE_ID_CHECK_TOOL_SCHEMA
-      });
+      jobs.push({ promptText: buildIdCheckPrompt_(), schema: ID_CHECK_RESPONSE_SCHEMA });
     }
 
-    const results = callClaudeJobs_(settings.apiKey, prepared, jobs);
+    const results = callGeminiJobs_(settings, prepared.part, jobs);
     if (results[0].error) throw results[0].error;
 
     const graded = normalizeGradeResult_(results[0].value, manifests);
     graded.notes = [];
-    if (settings.idCheck && results[1]) {
+    if (settings.idCheck) {
       if (results[1].error) {
         graded.notes.push('ID check failed, so student IDs were not double-checked: ' + String(results[1].error.message || results[1].error).slice(0, 120));
       } else {
@@ -456,18 +349,18 @@ function gradeWorksheetWithClaude(pdf, manifestOrList) {
     }
     return graded;
   } finally {
-    if (prepared !== pdf && typeof prepared.release === 'function') prepared.release();
+    if (prepared !== pdf) prepared.release();
   }
 }
 
 /**
- * Asks Claude Haiku only which assignment(s) a scanned PDF contains, without grading.
+ * Asks Gemini only which assignment(s) a scanned PDF contains, without grading.
  * Used when neither the teacher nor the file name says which answer key applies.
- * @param {Blob|{block: Object, usesFilesApi: boolean, release: Function}} pdf
- * @returns {Array<{assignmentCode: string, assignmentTitle: string}>}
+ * @param {Blob|{part: Object}} pdf - the PDF, or the result of preparePdfForGemini_
+ * @returns {Array<{assignmentCode: string, assignmentTitle: string}>} one entry per distinct code read
  */
-function identifyWorksheetWithClaude_(pdf) {
-  const settings = getClaudeGraderSettings_();
+function identifyWorksheetWithGemini_(pdf) {
+  const settings = getGeminiSettings_();
   const promptText = `This PDF is a scan of one or more printed math worksheets.
 Each worksheet has a printed Assignment Code in the top-right header next to a QR code (a short code of letters and digits, sometimes with a hyphen) and a printed assignment title in the header.
 
@@ -477,21 +370,12 @@ Copy the code and title exactly as printed. Do not guess: if a code cannot be re
 Output ONLY valid JSON in this shape:
 { "worksheets": [ { "assignmentCode": "", "assignmentTitle": "" } ] }`;
 
-  const prepared = pdf && pdf.block ? pdf : preparePdfForClaude_(pdf);
+  const prepared = pdf && pdf.part ? pdf : preparePdfForGemini_(pdf);
   let parsed;
   try {
-    parsed = callClaudeForStructuredJson_(settings.apiKey, {
-      tier: modelTier_(settings.fastModel),
-      model: settings.fastModel,
-      fallbackModels: CLAUDE_FAST_FALLBACK_MODELS,
-      maxTokens: 4096,
-      promptText: promptText,
-      toolName: 'submit_worksheet_ids',
-      toolDescription: 'Submit the distinct Assignment Codes and printed titles found on pages of this PDF.',
-      toolSchema: CLAUDE_IDENTIFY_TOOL_SCHEMA
-    }, prepared);
+    parsed = callGeminiForJson_(settings.apiKey, settings.model, promptText, prepared.part);
   } finally {
-    if (prepared !== pdf && typeof prepared.release === 'function') prepared.release();
+    if (prepared !== pdf) prepared.release();
   }
 
   const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.worksheets) ? parsed.worksheets : [parsed]);
@@ -506,115 +390,53 @@ Output ONLY valid JSON in this shape:
   return worksheets;
 }
 
-/**
- * Builds an Anthropic `/v1/messages` `UrlFetchApp` request object.
- */
-function buildClaudeRequestOptions_(apiKey, model, maxTokens, promptText, pdfPrepared, toolOpts) {
-  const headers = {
-    'x-api-key': apiKey,
-    'anthropic-version': CLAUDE_API_VERSION_
+function buildGeminiRequestOptions_(promptText, pdfPart, schema) {
+  const generationConfig = {
+    responseMimeType: 'application/json',
+    temperature: 0.1
   };
-  if (pdfPrepared && pdfPrepared.usesFilesApi) {
-    headers['anthropic-beta'] = CLAUDE_FILES_BETA_;
-  }
-
-  const body = {
-    model: model,
-    max_tokens: maxTokens || 16384,
-    temperature: 0,
-    system: toolOpts && toolOpts.toolName
-      ? `You are a precise automated math worksheet vision engine. Inspect the attached PDF carefully and return all extracted data by calling the "${toolOpts.toolName}" tool.`
-      : 'You are a precise automated math worksheet vision engine. Inspect the attached PDF carefully and respond with ONLY valid raw JSON matching the schema in the prompt.',
-    messages: [
-      {
-        role: 'user',
-        content: [
-          pdfPrepared.block,
-          { type: 'text', text: promptText }
-        ]
-      }
-    ]
-  };
-
-  if (toolOpts && toolOpts.toolName && toolOpts.toolSchema) {
-    body.tools = [
-      {
-        name: toolOpts.toolName,
-        description: toolOpts.toolDescription || 'Return structured JSON output.',
-        input_schema: toolOpts.toolSchema
-      }
-    ];
-    body.tool_choice = {
-      type: 'tool',
-      name: toolOpts.toolName
-    };
-  }
-
+  if (schema) generationConfig.responseSchema = schema;
   return {
     method: 'post',
     contentType: 'application/json',
-    headers: headers,
-    payload: JSON.stringify(body),
+    payload: JSON.stringify({
+      contents: [{ parts: [{ text: promptText }, pdfPart] }],
+      generationConfig: generationConfig
+    }),
     muteHttpExceptions: true
   };
 }
 
 /**
- * Reads one successful Claude `/v1/messages` reply: records hybrid usage, checks
- * stop reasons, and extracts either the tool_use JSON object or raw text JSON.
+ * Reads one successful Gemini reply: records its token use, refuses a reply
+ * that was cut off, and parses the JSON it contains.
  */
-function parseClaudeReply_(response, tier, expectedToolName) {
+function parseGeminiReply_(response) {
   const resJson = JSON.parse(response.getContentText());
-  recordClaudeUsage_(tier, resJson.usage);
-
-  if (resJson.stop_reason === 'max_tokens') {
-    const truncErr = new Error('Claude ran out of room before finishing its reply. Scan fewer worksheets into one PDF and try again.');
-    truncErr.noRetry = true; // a repeat would hit the same limit and double the cost
-    throw truncErr;
+  recordGeminiUsage_(resJson.usageMetadata);
+  const firstCandidate = resJson.candidates?.[0];
+  if (firstCandidate?.finishReason === 'MAX_TOKENS') {
+    throw new Error('Gemini ran out of room before finishing its reply. Scan fewer worksheets into one PDF and try again.');
   }
-  if (resJson.stop_reason === 'refusal') {
-    throw new Error('Claude declined to process this PDF.');
-  }
-
-  const blocks = Array.isArray(resJson.content) ? resJson.content : [];
-  if (expectedToolName) {
-    const toolBlock = blocks.find(b => b && b.type === 'tool_use' && b.name === expectedToolName && b.input);
-    if (toolBlock && typeof toolBlock.input === 'object') {
-      return toolBlock.input;
-    }
-  }
-  const anyTool = blocks.find(b => b && b.type === 'tool_use' && b.input && typeof b.input === 'object');
-  if (anyTool) {
-    return anyTool.input;
-  }
-
-  const text = blocks
-    .filter(b => b && b.type === 'text' && b.text)
-    .map(b => b.text)
-    .join('\n')
-    .trim();
+  const text = firstCandidate?.content?.parts?.[0]?.text;
   if (!text) {
-    throw new Error('No response generated from Claude Vision.');
+    throw new Error('No response generated from Gemini Vision.');
   }
   return parseGradingJson_(text);
 }
 
 /**
- * Fires multiple Claude requests concurrently about the same PDF (e.g. Sonnet grading
- * + Haiku ID check). Any request that fails on the parallel pass retries individually
- * with model fallbacks and backoff.
+ * Sends several requests about the same PDF at the same moment. Any request
+ * that does not succeed first time is retried on its own with the usual
+ * fallbacks. Never throws: each result is `{value}` or `{error}`.
  */
-function callClaudeJobs_(apiKey, pdfPrepared, jobs) {
-  const endpoint = 'https://api.anthropic.com/v1/messages';
+function callGeminiJobs_(settings, pdfPart, jobs) {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${settings.model}:generateContent?key=${settings.apiKey}`;
   let responses = [];
   try {
     responses = UrlFetchApp.fetchAll(jobs.map(job => Object.assign(
       { url: endpoint },
-      buildClaudeRequestOptions_(apiKey, job.model, job.maxTokens, job.promptText, pdfPrepared, {
-        toolName: job.toolName,
-        toolDescription: job.toolDescription,
-        toolSchema: job.toolSchema
-      })
+      buildGeminiRequestOptions_(job.promptText, pdfPart, job.schema)
     )));
   } catch (e) {
     responses = [];
@@ -624,13 +446,9 @@ function callClaudeJobs_(apiKey, pdfPrepared, jobs) {
     const response = responses[i];
     try {
       if (response && response.getResponseCode() === 200) {
-        try {
-          return { value: parseClaudeReply_(response, modelTier_(job.model), job.toolName) };
-        } catch (parseErr) {
-          if (parseErr && parseErr.noRetry) throw parseErr;
-        }
+        return { value: parseGeminiReply_(response) };
       }
-      return { value: callClaudeForStructuredJson_(apiKey, job, pdfPrepared) };
+      return { value: callGeminiForJson_(settings.apiKey, settings.model, job.promptText, pdfPart, job.schema) };
     } catch (err) {
       return { error: err };
     }
@@ -638,45 +456,34 @@ function callClaudeJobs_(apiKey, pdfPrepared, jobs) {
 }
 
 /**
- * Sends a prompt + PDF to Claude `/v1/messages` with fallback models (404),
- * transient retry backoff (429 / 500 / 503 / 529), and a plain-JSON fallback on 400.
+ * Sends a prompt plus a PDF to Gemini and returns the parsed JSON reply.
+ * Tries the fallback models when a model name is unknown (404), waits and
+ * retries when Gemini is busy (429 / 503), and refuses a reply that was cut off.
+ * When a reply schema is given, Gemini must answer in exactly that shape; if the
+ * model does not accept the schema (400), the request is repeated without it.
+ * @param {Object} pdfPart - `{inlineData: ...}` or `{fileData: ...}` from preparePdfForGemini_
  */
-function callClaudeForStructuredJson_(apiKey, job, pdfPrepared) {
-  const endpoint = 'https://api.anthropic.com/v1/messages';
-  const configuredModel = job.model;
-  const fallbacks = Array.isArray(job.fallbackModels) ? job.fallbackModels : [];
-  const modelsToTry = [configuredModel, ...fallbacks.filter(m => m !== configuredModel)];
+function callGeminiForJson_(apiKey, configuredModel, promptText, pdfPart, responseSchema) {
+  const schemaOptions = buildGeminiRequestOptions_(promptText, pdfPart, responseSchema);
+  let options = schemaOptions;
+
+  const modelsToTry = [configuredModel, ...FALLBACK_MODELS.filter(m => m !== configuredModel)];
   const busyWaitsMs = [4000, 12000];
-
-  const toolOpts = (job.toolName && job.toolSchema)
-    ? { toolName: job.toolName, toolDescription: job.toolDescription, toolSchema: job.toolSchema }
-    : null;
-
   let response = null;
   let status = 0;
-  let usedModel = configuredModel;
 
   for (const modelName of modelsToTry) {
-    usedModel = modelName;
-    let useTools = Boolean(toolOpts);
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
     for (let attempt = 0; ; attempt++) {
-      const options = buildClaudeRequestOptions_(
-        apiKey,
-        modelName,
-        job.maxTokens,
-        job.promptText,
-        pdfPrepared,
-        useTools ? toolOpts : null
-      );
       response = UrlFetchApp.fetch(endpoint, options);
       status = response.getResponseCode();
-
-      if ((status === 429 || status === 500 || status === 503 || status === 529) && attempt < busyWaitsMs.length) {
+      if ((status === 429 || status === 503) && attempt < busyWaitsMs.length) {
         Utilities.sleep(busyWaitsMs[attempt]);
         continue;
       }
-      if (status === 400 && useTools) {
-        useTools = false;
+      if (status === 400 && responseSchema && options === schemaOptions) {
+        // This model rejected the reply-shape rules: ask again without them
+        options = buildGeminiRequestOptions_(promptText, pdfPart, null);
         attempt = -1;
         continue;
       }
@@ -686,20 +493,20 @@ function callClaudeForStructuredJson_(apiKey, job, pdfPrepared) {
   }
 
   if (status !== 200) {
-    throw new Error(`Claude API Error (Status ${status}): ${response.getContentText().slice(0, 300)}`);
+    throw new Error(`Gemini API Error (Status ${status}): ${response.getContentText().slice(0, 300)}`);
   }
-  return parseClaudeReply_(response, modelTier_(usedModel), job.toolName);
+  return parseGeminiReply_(response);
 }
 
 /**
- * Parses the model's text JSON reply, tolerating a ```json code fence around it.
+ * Parses the model's JSON reply, tolerating a ```json code fence around it.
  */
 function parseGradingJson_(text) {
   const cleaned = String(text).trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
   try {
     return JSON.parse(cleaned);
   } catch (e) {
-    throw new Error(`Claude returned a reply that is not valid JSON: ${cleaned.slice(0, 200)}`);
+    throw new Error(`Gemini returned a reply that is not valid JSON: ${cleaned.slice(0, 200)}`);
   }
 }
 
@@ -842,6 +649,7 @@ function checkAnswerAgainstKey_(studentAnswer, keyQuestion) {
     const keyNumbers = keyQuestion.expected.map(parseAnswerNumber_).filter(n => n !== null);
     if (studentNumber !== null && keyNumbers.length > 0) {
       const equal = keyNumbers.some(k => Math.abs(k - studentNumber) <= 1e-9 * Math.max(1, Math.abs(k)));
+      // An equal value in a different form may not count when the rubric demands a form
       if (equal) return /simplest|simplif|lowest terms|reduced/i.test(keyQuestion.rubric) ? 'unknown' : 'match';
       return 'mismatch';
     }
@@ -850,7 +658,7 @@ function checkAnswerAgainstKey_(studentAnswer, keyQuestion) {
 }
 
 /**
- * Compares the Haiku ID check with the IDs the Sonnet grading read saw, paper by paper in
+ * Compares the ID check with the IDs the grading read saw, paper by paper in
  * page order, and marks every paper whose ID was read differently.
  */
 function applyIdCheck_(graded, idCheck) {
@@ -875,6 +683,15 @@ function applyIdCheck_(graded, idCheck) {
 /**
  * Recomputes a submission's totals from its questions instead of trusting the
  * model's arithmetic.
+ *
+ * With an answer key, the questions are lined up to the key by question number:
+ * every key question appears exactly once, in order. A question the model did
+ * not return is added as "not graded" (worth 0, listed in `missingQuestions`)
+ * so later answers can never slide into the wrong question's column.
+ * Points possible come from the key; points earned are clamped to 0..possible.
+ * A written answer that code can confirm matches the key gets full credit; a
+ * wrong multiple-choice letter gets none; a full-credit answer that code can
+ * see is a different number is listed in `reviewNotes`.
  */
 function scoreSubmission_(submission, keyDetails) {
   const keyPoints = keyDetails
@@ -890,6 +707,7 @@ function scoreSubmission_(submission, keyDetails) {
 
   if (!keyPoints) {
     if (rawQuestions.length === 0) {
+      // Nothing to add up: keep whatever totals the model reported
       return {
         ...submission,
         questions: [],
@@ -914,11 +732,14 @@ function scoreSubmission_(submission, keyDetails) {
 
   const keyNumbers = Object.keys(keyPoints).map(Number).sort((x, y) => x - y);
 
+  // Match the model's questions to the key by question number (first one wins)
   const byNumber = {};
   rawQuestions.forEach(q => {
     const n = parseInt(q.orderIndex, 10);
     if (keyPoints[n] !== undefined && byNumber[n] === undefined) byNumber[n] = q;
   });
+  // If the model numbered nothing usefully but returned exactly one answer per
+  // key question, its order is the only information there is: use it.
   if (Object.keys(byNumber).length === 0 && rawQuestions.length === keyNumbers.length) {
     keyNumbers.forEach((n, i) => { byNumber[n] = rawQuestions[i]; });
   }
@@ -944,6 +765,8 @@ function scoreSubmission_(submission, keyDetails) {
     let feedback = String(q.feedback || '');
     let isCorrect = q.isCorrect;
 
+    // Check the written answer against the key in code, so a question with one
+    // right answer cannot be scored differently from one read to the next
     const check = checkAnswerAgainstKey_(q.studentAnswer, keyDetails[n]);
     if (check === 'match' && pointsEarned < pointsPossible) {
       pointsEarned = pointsPossible;
@@ -972,7 +795,7 @@ function scoreSubmission_(submission, keyDetails) {
 
 /**
  * Lightweight helper to detect the Assignment Code from a PDF filename first,
- * avoiding an extra Claude Vision call whenever the filename already starts
+ * avoiding an extra Gemini Vision call whenever the filename already starts
  * with or contains the code (e.g. "ALG-701_Scan.pdf" or "M4821.pdf").
  *
  * @param {string} fileName - Name of the file in Google Drive
@@ -980,6 +803,8 @@ function scoreSubmission_(submission, keyDetails) {
  */
 function detectAssignmentCodeFromFileName(fileName) {
   if (!fileName) return null;
+  // Match patterns like ALG-701, M1024, MATH-101, etc.
+  // Letters/digits must not touch the code, but "_" may (as in "ALG-701_Scan.pdf")
   const match = String(fileName).match(/(?<![A-Za-z0-9])([A-Z]{1,5}-?\d{3,5})(?![A-Za-z0-9])/i);
   return match ? match[1].toUpperCase() : null;
 }

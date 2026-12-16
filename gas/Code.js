@@ -25,6 +25,7 @@ function onOpen() {
     .addItem('📊 Setup / Format All Sheets (Roster, Gradebook & Standards)', 'setupAllSheets')
     .addSeparator()
     .addItem('🔗 Test Connection to Worksheet Maker', 'testSupabaseConnection')
+    .addItem('⚙️ Set Gemini API Key', 'setGeminiApiKeyPrompt')
     .addItem('⚙️ Set Claude API Key', 'setClaudeApiKeyPrompt')
     .addItem('🔐 Web Access Security Setup', 'setupWebAccessSecurity')
     .addItem('♻️ Reset Teacher Link Key', 'resetTeacherWebKey')
@@ -545,6 +546,90 @@ function promptAndSaveApiKey_(dialogTitle, inputPrompt, propName, successMsg) {
     } else {
       ui.alert('Notice', 'Key was not changed.', ui.ButtonSet.OK);
     }
+  }
+}
+
+/**
+ * Verifies a Gemini API key against Gemini generateContent (tries GEMINI_MODEL + fallbacks on 404).
+ */
+function testGeminiApiKey_(apiKey) {
+  const props = PropertiesService.getScriptProperties();
+  const primary = String(props.getProperty('GEMINI_MODEL') || (typeof GEMINI_MODEL !== 'undefined' ? GEMINI_MODEL : 'gemini-3.8-flash')).trim();
+  const fallbacks = (typeof FALLBACK_MODELS !== 'undefined' && Array.isArray(FALLBACK_MODELS))
+    ? FALLBACK_MODELS
+    : ['gemini-flash-latest', 'gemini-2.5-flash'];
+  const modelsToTry = [primary, ...fallbacks.filter(m => m !== primary)];
+
+  let lastStatus = 0;
+  let lastError = 'Unknown error';
+
+  for (let i = 0; i < modelsToTry.length; i++) {
+    const modelName = modelsToTry[i];
+    try {
+      const resp = UrlFetchApp.fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'post',
+          contentType: 'application/json',
+          payload: JSON.stringify({
+            contents: [{ parts: [{ text: 'Reply OK' }] }],
+            generationConfig: { maxOutputTokens: 8, temperature: 0 }
+          }),
+          muteHttpExceptions: true
+        }
+      );
+      lastStatus = resp.getResponseCode();
+      if (lastStatus === 200) {
+        return { ok: true, model: modelName, status: 200 };
+      }
+      lastError = resp.getContentText().slice(0, 260);
+      try {
+        const parsed = JSON.parse(resp.getContentText() || '{}');
+        if (parsed.error && parsed.error.message) lastError = parsed.error.message;
+      } catch (je) {}
+      if (lastStatus !== 404) break;
+    } catch (e) {
+      lastError = e.message || String(e);
+      break;
+    }
+  }
+
+  return { ok: false, status: lastStatus, error: lastError };
+}
+
+/**
+ * Teacher Settings Dialog to store Gemini API Key securely in ScriptProperties and verify it live.
+ */
+function setGeminiApiKeyPrompt() {
+  const ui = SpreadsheetApp.getUi();
+  const props = PropertiesService.getScriptProperties();
+  const currentKey = props.getProperty('GEMINI_API_KEY');
+  const maskedKey = currentKey ? `(Current key: ${currentKey.slice(0, 10)}...${currentKey.slice(-4)})` : '(No key set yet)';
+
+  const response = ui.prompt(
+    'Configure Gemini Vision API Key',
+    `Enter your Google AI Studio / Gemini API key (AIza...):\n${maskedKey}`,
+    ui.ButtonSet.OK_CANCEL
+  );
+
+  if (response.getSelectedButton() !== ui.Button.OK) return;
+
+  const newKey = response.getResponseText().trim();
+  if (!newKey) {
+    ui.alert('Notice', 'Key was not changed.', ui.ButtonSet.OK);
+    return;
+  }
+
+  props.setProperty('GEMINI_API_KEY', newKey);
+  const test = testGeminiApiKey_(newKey);
+  if (test.ok) {
+    ui.alert('Success ✅', `Gemini API Key saved and verified live with ${test.model}! You're ready to grade.`, ui.ButtonSet.OK);
+  } else {
+    ui.alert(
+      'Key Saved — Test Failed ⚠️',
+      `Your key was saved, but Google's API returned HTTP ${test.status || 'error'}:\n\n${test.error}`,
+      ui.ButtonSet.OK
+    );
   }
 }
 
@@ -2080,7 +2165,7 @@ function assignmentTitlesAgree_(scannedTitle, storedTitle) {
 /**
  * Works out which answer key(s) a scan file should be graded against.
  * Order of trust: the teacher's choice in the sidebar, a code in the file name,
- * then the code(s) Claude reads off the pages (each must also match its title).
+ * then the code(s) Gemini reads off the pages (each must also match its title).
  * A stack holding several assignments gets one key per assignment.
  * Throws a teacher-readable reason when the keys cannot be settled, because a
  * worksheet is never graded without its answer key.
@@ -2093,7 +2178,7 @@ function resolveManifestsForScan_(file, pdf, selectedManifest, getManifestCached
   const hinted = fileCodeHint ? getManifestCached(fileCodeHint) : null;
   if (hinted) return [hinted];
 
-  const found = identifyWorksheetWithClaude_(pdf);
+  const found = identifyWorksheetWithGemini_(pdf);
   if (found.length === 0) {
     throw new Error('could not read an assignment code on the page. Choose the assignment in the dropdown and grade again.');
   }
@@ -2282,14 +2367,14 @@ function runGradingFromSidebar(selectedAssignmentCode) {
 
   try {
     const startedAt = Date.now();
-    resetClaudeUsage_();
+    resetGeminiUsage_();
     setupRosterSheet(true);
     const sheet = setupGradebookSheet(true);
     const rosterInfo = getRosterData();
 
-    const apiKey = PropertiesService.getScriptProperties().getProperty('ANTHROPIC_API_KEY');
+    const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
     if (!apiKey) {
-      throw new Error("Claude API key is not set. Click '⚙️ Set Claude Key' at the bottom of the panel (or '📐 Math Autograder ➔ ⚙️ Set Claude API Key').");
+      throw new Error("Gemini API key is not set. Click '⚙️ Set Gemini Key' at the bottom of the panel.");
     }
 
     const { scanFolder, scannedFolder } = getAutograderScanFolders_();
@@ -2366,13 +2451,13 @@ function runGradingFromSidebar(selectedAssignmentCode) {
           continue;
         }
 
-        // Prepared once and shared by every Claude request about this file
-        const pdf = preparePdfForClaude_(file.getBlob());
+        // Prepared once and shared by every Gemini request about this file
+        const pdf = preparePdfForGemini_(file.getBlob());
         let gradeResult;
         let manifests;
         try {
           manifests = resolveManifestsForScan_(file, pdf, selectedManifest, getManifestCached);
-          gradeResult = gradeWorksheetWithClaude(pdf, manifests);
+          gradeResult = gradeWorksheetWithGemini(pdf, manifests);
         } finally {
           pdf.release();
         }
@@ -2456,7 +2541,7 @@ function runGradingFromSidebar(selectedAssignmentCode) {
     if (filesLeftForNextRun > 0) {
       parts.push(`⏱️ Stopped to stay inside Google's time limit with ${filesLeftForNextRun} file(s) left. Click Grade again to continue.`);
     }
-    const usageLine = describeClaudeUsage_();
+    const usageLine = describeGeminiUsage_();
     if (usageLine) parts.push(usageLine);
     const message = parts.join(' ');
 
