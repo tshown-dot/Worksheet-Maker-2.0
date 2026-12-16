@@ -66,7 +66,7 @@
         onclick="runAutograderFromDashboard()"
         id="gradeScansBtn"
         class="flex items-center space-x-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold transition cursor-pointer shadow-sm"
-        title="Scan 'For AutoGrader' Drive folder, grade new PDFs with Claude Vision (Sonnet + Haiku), and import into Gradebook"
+        title="Scan 'For AutoGrader' Drive folder, grade new PDFs with Claude Vision (Haiku 4.5), and import into Gradebook"
       >
         <span id="gradeScansIcon">🚀</span>
         <span id="gradeScansText">Import & Grade Scans</span>
@@ -832,7 +832,7 @@
       if (txt) txt.textContent = 'Scanning & Grading...';
 
       banner.className = 'no-print px-5 py-2.5 border-b bg-blue-50 border-blue-200 text-blue-900 text-xs font-bold flex items-center justify-between';
-      bannerText.innerHTML = '<span class="animate-spin inline-block">🔄</span><span>Reading PDF scans from "For AutoGrader" folder & grading with Claude Vision (Sonnet + Haiku)... Please wait.</span>';
+      bannerText.innerHTML = '<span class="animate-spin inline-block">🔄</span><span>Reading PDF scans from "For AutoGrader" folder & grading with Claude Haiku 4.5... Please wait.</span>';
 
       if (typeof google !== 'undefined' && google.script && google.script.run) {
         callTeacherServer(google.script.run

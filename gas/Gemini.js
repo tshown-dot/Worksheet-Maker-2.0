@@ -3,22 +3,24 @@
  * WORKSHEET MAKER 2.0 - HYBRID CLAUDE VISION AI GRADING ENGINE
  * ==============================================================================
  *
- * Uses a hybrid Anthropic Claude pipeline:
- *  - Claude Sonnet (`claude-sonnet-4-6`) for reading handwritten math work & grading
- *    every problem against the official Supabase answer key + rubric.
- *  - Claude Haiku (`claude-haiku-4-5`) for fast Student ID double-checking and
- *    Assignment Code detection on untagged PDFs.
+ * Uses Anthropic Claude Haiku 4.5 (`claude-haiku-4-5`, with Sonnet fallback)
+ * for fast, cost-effective handwritten math grading, Student ID double-checking,
+ * and Assignment Code detection on untagged PDFs.
  *
  * Supports both single-student PDFs and multi-student copier batches, and uses
  * Anthropic's Files API automatically for large PDFs (> 20 MB).
  */
 
-const CLAUDE_GRADE_MODEL = 'claude-sonnet-4-6';
-const CLAUDE_GRADE_FALLBACK_MODELS = ['claude-sonnet-4-5', 'claude-sonnet-4-20250514'];
+const CLAUDE_GRADE_MODEL = 'claude-haiku-4-5';
+const CLAUDE_GRADE_FALLBACK_MODELS = ['claude-haiku-4-5-20251001', 'claude-sonnet-4-6'];
 const CLAUDE_FAST_MODEL = 'claude-haiku-4-5';
 const CLAUDE_FAST_FALLBACK_MODELS = ['claude-haiku-4-5-20251001', 'claude-sonnet-4-6'];
 const CLAUDE_API_VERSION_ = '2023-06-01';
 const CLAUDE_FILES_BETA_ = 'files-api-2025-04-14';
+
+function modelTier_(modelName) {
+  return /haiku/i.test(String(modelName || '')) ? 'haiku' : 'sonnet';
+}
 
 /**
  * Exact JSON tool schema for forced structured output during math grading.
@@ -417,7 +419,7 @@ function gradeWorksheetWithClaude(pdf, manifestOrList) {
   try {
     const jobs = [
       {
-        tier: 'sonnet',
+        tier: modelTier_(settings.gradeModel),
         model: settings.gradeModel,
         fallbackModels: CLAUDE_GRADE_FALLBACK_MODELS,
         maxTokens: 16384,
@@ -429,7 +431,7 @@ function gradeWorksheetWithClaude(pdf, manifestOrList) {
     ];
     if (settings.idCheck) {
       jobs.push({
-        tier: 'haiku',
+        tier: modelTier_(settings.fastModel),
         model: settings.fastModel,
         fallbackModels: CLAUDE_FAST_FALLBACK_MODELS,
         maxTokens: 4096,
@@ -479,7 +481,7 @@ Output ONLY valid JSON in this shape:
   let parsed;
   try {
     parsed = callClaudeForStructuredJson_(settings.apiKey, {
-      tier: 'haiku',
+      tier: modelTier_(settings.fastModel),
       model: settings.fastModel,
       fallbackModels: CLAUDE_FAST_FALLBACK_MODELS,
       maxTokens: 4096,
@@ -620,7 +622,7 @@ function callClaudeJobs_(apiKey, pdfPrepared, jobs) {
     const response = responses[i];
     try {
       if (response && response.getResponseCode() === 200) {
-        return { value: parseClaudeReply_(response, job.tier, job.toolName) };
+        return { value: parseClaudeReply_(response, modelTier_(job.model), job.toolName) };
       }
       return { value: callClaudeForStructuredJson_(apiKey, job, pdfPrepared) };
     } catch (err) {
@@ -646,8 +648,10 @@ function callClaudeForStructuredJson_(apiKey, job, pdfPrepared) {
 
   let response = null;
   let status = 0;
+  let usedModel = configuredModel;
 
   for (const modelName of modelsToTry) {
+    usedModel = modelName;
     let useTools = Boolean(toolOpts);
     for (let attempt = 0; ; attempt++) {
       const options = buildClaudeRequestOptions_(
@@ -678,7 +682,7 @@ function callClaudeForStructuredJson_(apiKey, job, pdfPrepared) {
   if (status !== 200) {
     throw new Error(`Claude API Error (Status ${status}): ${response.getContentText().slice(0, 300)}`);
   }
-  return parseClaudeReply_(response, job.tier, job.toolName);
+  return parseClaudeReply_(response, modelTier_(usedModel), job.toolName);
 }
 
 /**
