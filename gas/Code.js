@@ -25,7 +25,6 @@ function onOpen() {
     .addItem('📊 Setup / Format All Sheets (Roster, Gradebook & Standards)', 'setupAllSheets')
     .addSeparator()
     .addItem('🔗 Test Connection to Worksheet Maker', 'testSupabaseConnection')
-    .addItem('⚙️ Set Gemini API Key', 'setGeminiApiKeyPrompt')
     .addItem('⚙️ Set Claude API Key', 'setClaudeApiKeyPrompt')
     .addItem('🔐 Web Access Security Setup', 'setupWebAccessSecurity')
     .addItem('♻️ Reset Teacher Link Key', 'resetTeacherWebKey')
@@ -547,18 +546,6 @@ function promptAndSaveApiKey_(dialogTitle, inputPrompt, propName, successMsg) {
       ui.alert('Notice', 'Key was not changed.', ui.ButtonSet.OK);
     }
   }
-}
-
-/**
- * Teacher Settings Dialog to store Gemini API Key securely in ScriptProperties
- */
-function setGeminiApiKeyPrompt() {
-  promptAndSaveApiKey_(
-    'Configure Gemini Vision API Key',
-    'Enter your Google AI Studio / Gemini API key:',
-    'GEMINI_API_KEY',
-    'Gemini API Key saved securely!'
-  );
 }
 
 /**
@@ -2093,7 +2080,7 @@ function assignmentTitlesAgree_(scannedTitle, storedTitle) {
 /**
  * Works out which answer key(s) a scan file should be graded against.
  * Order of trust: the teacher's choice in the sidebar, a code in the file name,
- * then the code(s) Gemini reads off the pages (each must also match its title).
+ * then the code(s) Claude reads off the pages (each must also match its title).
  * A stack holding several assignments gets one key per assignment.
  * Throws a teacher-readable reason when the keys cannot be settled, because a
  * worksheet is never graded without its answer key.
@@ -2106,7 +2093,7 @@ function resolveManifestsForScan_(file, pdf, selectedManifest, getManifestCached
   const hinted = fileCodeHint ? getManifestCached(fileCodeHint) : null;
   if (hinted) return [hinted];
 
-  const found = identifyWorksheetWithGemini_(pdf);
+  const found = identifyWorksheetWithClaude_(pdf);
   if (found.length === 0) {
     throw new Error('could not read an assignment code on the page. Choose the assignment in the dropdown and grade again.');
   }
@@ -2295,14 +2282,14 @@ function runGradingFromSidebar(selectedAssignmentCode) {
 
   try {
     const startedAt = Date.now();
-    resetGeminiUsage_();
+    resetClaudeUsage_();
     setupRosterSheet(true);
     const sheet = setupGradebookSheet(true);
     const rosterInfo = getRosterData();
 
-    const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+    const apiKey = PropertiesService.getScriptProperties().getProperty('ANTHROPIC_API_KEY');
     if (!apiKey) {
-      throw new Error("Gemini API key is not set. Click '⚙️ Set Gemini Key' at the bottom of the panel.");
+      throw new Error("Claude API key is not set. Click '⚙️ Set Claude Key' at the bottom of the panel (or '📐 Math Autograder ➔ ⚙️ Set Claude API Key').");
     }
 
     const { scanFolder, scannedFolder } = getAutograderScanFolders_();
@@ -2379,13 +2366,13 @@ function runGradingFromSidebar(selectedAssignmentCode) {
           continue;
         }
 
-        // Prepared once and shared by every Gemini request about this file
-        const pdf = preparePdfForGemini_(file.getBlob());
+        // Prepared once and shared by every Claude request about this file
+        const pdf = preparePdfForClaude_(file.getBlob());
         let gradeResult;
         let manifests;
         try {
           manifests = resolveManifestsForScan_(file, pdf, selectedManifest, getManifestCached);
-          gradeResult = gradeWorksheetWithGemini(pdf, manifests);
+          gradeResult = gradeWorksheetWithClaude(pdf, manifests);
         } finally {
           pdf.release();
         }
@@ -2469,7 +2456,7 @@ function runGradingFromSidebar(selectedAssignmentCode) {
     if (filesLeftForNextRun > 0) {
       parts.push(`⏱️ Stopped to stay inside Google's time limit with ${filesLeftForNextRun} file(s) left. Click Grade again to continue.`);
     }
-    const usageLine = describeGeminiUsage_();
+    const usageLine = describeClaudeUsage_();
     if (usageLine) parts.push(usageLine);
     const message = parts.join(' ');
 
