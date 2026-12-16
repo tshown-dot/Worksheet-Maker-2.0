@@ -350,14 +350,14 @@ For each question on the student's worksheet:
 - Mathematical Equivalence: Accept mathematically equivalent answers (for example a decimal and its equal fraction, or an answer with and without "x =") unless the prompt or rubric explicitly requires a specific form (such as simplest fraction form).
 
 SCRATCH WORK & PARTIAL CREDIT (apply to EVERY question, not only correct ones):
-- The scratch work in the open workspace above the answer box is part of the student's answer. Read it for every question BEFORE deciding the score, and describe what you saw in "workShown" in a few words (for example which steps or calculations are written). Use "no work shown" only when the workspace is truly empty.
+- The scratch work in the open workspace above the answer box is part of the student's answer. Read it for every question BEFORE deciding the score, and describe what you saw in "workShown" in AT MOST 8 words (for example "set up equation, divided both sides"). Use "no work shown" only when the workspace is truly empty.
 - Full credit: the final answer is correct or mathematically equivalent.
 - Answer outside the box: if the "FINAL ANSWER" box is empty but the student clearly reached a final answer in the workspace (for example it is circled, boxed, underlined, or is the last line of the work), treat that as the student's final answer. Record it in "studentAnswer", say in the feedback that it was found in the work area, and give full credit if it is correct. Only report a blank answer when no final answer appears anywhere for that question.
 - Partial credit: when the final answer is wrong, incomplete or blank, go through the question's rubric notes one step at a time and award the points for every step the student's work clearly shows done correctly. For example, on a 2-point question whose rubric gives 1 point for the setup and 1 point for the result, a correct setup followed by a calculation slip earns 1 point.
 - Award a rubric step only for something the student actually wrote. If a step describes what the student should recognise or understand, give the point only when the written work or the answer shows it. Never give a point merely because a number from the question was left unchanged or copied; the answer must also show the change the question asks for.
 - If a question has no rubric notes, award up to half of its points when the work shows a correct method that went wrong through a small calculation, sign or copying slip.
 - Do not award partial credit for a wrong answer with no supporting work, and never give more than the question's points.
-- Diagnostic Feedback: Provide a concise, constructive note saying which steps were earned and where the work went wrong, ending with the question's standard code in square brackets.
+- Diagnostic Feedback (KEEP IT SHORT, output length is limited): for a full-credit question, "feedback" must be exactly "Correct [STANDARD]". For any other question write ONE short sentence (max 20 words) saying which steps were earned and where the work went wrong, ending with the standard code in square brackets.
 
 CONFIDENCE ("confidence"), one value per student:
 - "high": the Student ID and every answer were clearly legible.
@@ -422,7 +422,7 @@ function gradeWorksheetWithClaude(pdf, manifestOrList) {
         tier: modelTier_(settings.gradeModel),
         model: settings.gradeModel,
         fallbackModels: CLAUDE_GRADE_FALLBACK_MODELS,
-        maxTokens: 16384,
+        maxTokens: 32000,
         promptText: buildGradingPrompt_(manifests),
         toolName: 'submit_grading_results',
         toolDescription: 'Submit structured grading results for all student worksheets in this PDF.',
@@ -568,7 +568,9 @@ function parseClaudeReply_(response, tier, expectedToolName) {
   recordClaudeUsage_(tier, resJson.usage);
 
   if (resJson.stop_reason === 'max_tokens') {
-    throw new Error('Claude ran out of room before finishing its reply. Scan fewer worksheets into one PDF and try again.');
+    const truncErr = new Error('Claude ran out of room before finishing its reply. Scan fewer worksheets into one PDF and try again.');
+    truncErr.noRetry = true; // a repeat would hit the same limit and double the cost
+    throw truncErr;
   }
   if (resJson.stop_reason === 'refusal') {
     throw new Error('Claude declined to process this PDF.');
@@ -622,7 +624,11 @@ function callClaudeJobs_(apiKey, pdfPrepared, jobs) {
     const response = responses[i];
     try {
       if (response && response.getResponseCode() === 200) {
-        return { value: parseClaudeReply_(response, modelTier_(job.model), job.toolName) };
+        try {
+          return { value: parseClaudeReply_(response, modelTier_(job.model), job.toolName) };
+        } catch (parseErr) {
+          if (parseErr && parseErr.noRetry) throw parseErr;
+        }
       }
       return { value: callClaudeForStructuredJson_(apiKey, job, pdfPrepared) };
     } catch (err) {
