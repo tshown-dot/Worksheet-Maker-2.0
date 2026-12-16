@@ -3105,7 +3105,7 @@ function handleGenerateAndSavePODWeek_(body) {
 
   groupOrder.forEach(groupName => {
     const groupItems = groupMap[groupName];
-    const shortCode = 'M' + Math.floor(1000 + Math.random() * 9000);
+    let shortCode = 'M' + Math.floor(1000 + Math.random() * 9000);
     const totalPages = groupItems.length > 6 ? 2 : 1;
     const perPageLimit = totalPages === 2 ? Math.ceil(groupItems.length / 2) : groupItems.length;
 
@@ -3131,14 +3131,21 @@ function handleGenerateAndSavePODWeek_(body) {
       }
     };
 
-    const wsResp = UrlFetchApp.fetch(`${SUPABASE_CONFIG.url}/rest/v1/worksheets`, {
-      method: 'post',
-      headers: Object.assign({}, sbHeaders, { 'Prefer': 'return=representation' }),
-      payload: JSON.stringify(wsPayload),
-      muteHttpExceptions: true
-    });
+    // The short code is random, so it can already be taken: pick another and try again.
+    let wsResp, wsStatus;
+    for (let attempt = 0; attempt < 12; attempt++) {
+      wsResp = UrlFetchApp.fetch(`${SUPABASE_CONFIG.url}/rest/v1/worksheets`, {
+        method: 'post',
+        headers: Object.assign({}, sbHeaders, { 'Prefer': 'return=representation' }),
+        payload: JSON.stringify(wsPayload),
+        muteHttpExceptions: true
+      });
+      wsStatus = wsResp.getResponseCode();
+      if (wsStatus !== 409 || wsResp.getContentText().indexOf('short_code') === -1) break;
+      shortCode = 'M' + Math.floor(1000 + Math.random() * 9000);
+      wsPayload.short_code = shortCode;
+    }
 
-    const wsStatus = wsResp.getResponseCode();
     if (wsStatus < 200 || wsStatus >= 300) {
       throw new Error(`Supabase worksheet insert failed (${wsStatus}): ${wsResp.getContentText()}`);
     }
